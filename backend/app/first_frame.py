@@ -1,6 +1,9 @@
 """SAM3 first-frame image segmentation for point / box / mask / text prompts."""
+from contextlib import nullcontext
+
 import numpy as np
 from PIL import Image
+import torch
 
 
 def _to_numpy(value):
@@ -21,8 +24,19 @@ def _as_probability_mask(masks, scores):
 
 
 def segment_first_frame(bundle, image_path, prompt):
+    amp = (
+        torch.autocast(device_type="cuda", dtype=torch.bfloat16)
+        if torch.cuda.is_available()
+        else nullcontext()
+    )
+    with amp:
+        return _segment_first_frame(bundle, image_path, prompt)
+
+
+def _segment_first_frame(bundle, image_path, prompt):
     model = bundle.model
     processor = bundle.processor
+    processor.confidence_threshold = 0.5
     mode = prompt.get("mode")
 
     with Image.open(image_path) as image:
