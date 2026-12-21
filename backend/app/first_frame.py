@@ -3,12 +3,18 @@ import numpy as np
 from PIL import Image
 
 
+def _to_numpy(value):
+    if hasattr(value, "detach"):
+        return value.detach().float().cpu().numpy()
+    return np.asarray(value)
+
+
 def _as_probability_mask(masks, scores):
-    scores = list(scores)
-    if not scores:
+    scores_arr = _to_numpy(scores).reshape(-1)
+    if scores_arr.size == 0:
         raise ValueError("SAM3 did not return any mask")
-    best = int(np.argmax(scores))
-    mask = masks[best]
+    best = int(np.argmax(scores_arr))
+    mask = _to_numpy(masks)[best]
     if mask.ndim == 3:
         mask = mask[0]
     return np.asarray(mask) > 0
