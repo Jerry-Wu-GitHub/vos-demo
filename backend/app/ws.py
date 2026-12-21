@@ -195,6 +195,14 @@ class ClientSession:
             await self.outbox.send_text({"type": "pong"})
         elif msg_type == "start":
             self.handle_start(payload)
+        elif msg_type == "end_stream":
+            store = self.store
+            if store is not None:
+                store.mark_end()
+        elif msg_type == "reopen_stream":
+            store = self.store
+            if store is not None:
+                store.reopen()
         elif msg_type == "reset":
             self.reset_session()
             await self.outbox.send_text({"type": "status", "stage": "reset", "message": "会话已重置"})
@@ -221,6 +229,10 @@ class ClientSession:
         width = int(header.get("width") or 0)
         height = int(header.get("height") or 0)
         total_frames = int(header.get("total_frames") or 0)
+        try:
+            fps = float(header.get("fps") or 10)
+        except (TypeError, ValueError):
+            fps = 10.0
         if width <= 0 or height <= 0 or total_frames <= 0:
             await self.outbox.send_text({"type": "error", "message": "首帧元数据无效"})
             return
@@ -235,7 +247,9 @@ class ClientSession:
             self.phase = "first_frame"
             self.total_frames = total_frames
         session_dir = Path(self.settings.session_dir) / uuid.uuid4().hex
-        store = FrameStore(session_dir, total_frames, width, height)
+        duration_hint = total_frames / max(fps, 1.0)
+        capacity = max(total_frames, int(duration_hint * 30) + 32)
+        store = FrameStore(session_dir, total_frames, width, height, capacity=capacity)
         store.write_frame(0, payload)
         with self.state_lock:
             self.store = store
@@ -251,7 +265,7 @@ class ClientSession:
         if store is None:
             return
         index = int(header.get("index", -1))
-        if index <= 0 or index >= store.total_frames:
+        if index <= 0:
             return
         try:
             store.write_frame(index, payload)
@@ -385,13 +399,6 @@ class ClientSession:
         engine = None
         pinned = False
         try:
-            if store.total_frames <= 1:
-                self.outbox.send_text_threadsafe({
-                    "type": "done",
-                    "total_frames": store.total_frames,
-                })
-                self._set_phase("done")
-                return
             bundle = self.manager.pin(base_key)
             pinned = True
             if base_key == "sam3" and scheme == "base":
@@ -420,8 +427,10 @@ class ClientSession:
                 return
             self._send_status("inferencing", "推理进行中…")
 
-            for t in range(1, store.total_frames):
-                store.wait_frame(t)
+            t = 1
+            while True:
+                if not store.wait_for_frame_or_end(t):
+                    break
                 if not self._alive(gen):
                     return
                 with self.manager.lock:
@@ -436,10 +445,11 @@ class ClientSession:
                     "width": store.width,
                     "height": store.height,
                 }, png_out))
+                t += 1
             if self._alive(gen):
                 self.outbox.send_text_threadsafe({
                     "type": "done",
-                    "total_frames": store.total_frames,
+                    "total_frames": store.frame_count(),
                 })
                 self._set_phase("done")
         except SessionCancelled:

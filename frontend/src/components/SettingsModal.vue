@@ -12,7 +12,7 @@
         <label class="field">
           <span>发送帧率（帧/秒）</span>
           <input v-model.number="draft.fps" type="number" min="1" max="30" step="1" />
-          <small>默认 10 帧/秒，前端按该帧率抽帧后逐帧发送。</small>
+          <small>默认 6 帧/秒，修改后立即作用于当前会话。</small>
         </label>
         <label class="field">
           <span>发送帧分辨率</span>
@@ -48,7 +48,7 @@ const props = defineProps({
 })
 const emit = defineEmits(['close', 'apply'])
 
-const draft = reactive({ fps: 10, resolution: 480, lead: 3 })
+const draft = reactive({ fps: 6, resolution: 480, lead: 3 })
 
 watch(
   () => props.open,
@@ -63,7 +63,7 @@ watch(
 )
 
 function apply() {
-  const fps = Math.min(30, Math.max(1, Number(draft.fps) || 10))
+  const fps = Math.min(30, Math.max(1, Number(draft.fps) || 6))
   const lead = Math.min(12, Math.max(1, Number(draft.lead) || 3))
   const resolution = Number(draft.resolution) || 480
   emit('apply', { fps, resolution, lead })

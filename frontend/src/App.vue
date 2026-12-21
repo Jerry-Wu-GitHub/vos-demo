@@ -50,7 +50,7 @@
               <div v-if="phase === 'preparing'" class="stage-cover">正在载入视频…</div>
               <div v-if="phase === 'warming'" class="stage-badge">{{ warmingText }}</div>
               <div class="stage-meta">
-                {{ originalWidth }}×{{ originalHeight }} → {{ targetWidth }}×{{ targetHeight }}
+                {{ originalWidth }}×{{ originalHeight }} → {{ captureWidth }}×{{ captureHeight }}
                 · {{ totalFrames }} 帧 @ {{ settings.fps }} fps
               </div>
             </div>
@@ -69,7 +69,7 @@
                 :disabled="!['running', 'done'].includes(phase) || totalFrames <= 1"
                 @input="onSliderInput"
               />
-              <span class="mono timeline-label">{{ currentIndex }} / {{ Math.max(0, totalFrames - 1) }}</span>
+              <span class="mono timeline-label">{{ timelineLabel }}</span>
             </div>
 
             <div class="stage-actions">
@@ -244,7 +244,7 @@ const phaseLabels = {
   error: '错误',
 }
 
-const settings = reactive({ fps: 10, resolution: 480, lead: 3 })
+const settings = reactive({ fps: 6, resolution: 480, lead: 3 })
 const showSettings = ref(false)
 const baseModel = ref('sam2_small')
 const scheme = ref('base')
@@ -271,6 +271,9 @@ const originalWidth = ref(0)
 const originalHeight = ref(0)
 const targetWidth = ref(0)
 const targetHeight = ref(0)
+const captureWidth = ref(0)
+const captureHeight = ref(0)
+const frameTimes = ref([])
 const totalFrames = ref(0)
 const duration = ref(0)
 const currentIndex = ref(0)
@@ -294,6 +297,8 @@ let bitmapOrder = []
 let nextSendIndex = 1
 let highestReturned = 0
 let pumpRunning = false
+let pumpPromise = null
+let endStreamSent = false
 let firstPredictedBlob = null
 let pointerState = null
 let drawToken = 0
@@ -313,6 +318,14 @@ const phaseLabel = computed(() => phaseLabels[phase.value] || phase.value)
 const progressPercent = computed(() => {
   if (!totalFrames.value) return 0
   return Math.min(100, Math.round((receivedCount.value / totalFrames.value) * 100))
+})
+const timelineLabel = computed(() => {
+  const times = frameTimes.value
+  const maxIndex = Math.max(0, times.length - 1)
+  const idx = clamp(currentIndex.value, 0, maxIndex)
+  const currentTime = times[idx] ?? 0
+  const totalTime = duration.value || times[times.length - 1] || 0
+  return `${idx} / ${maxIndex} · ${formatTime(currentTime)} / ${formatTime(totalTime)}`
 })
 const canStart = computed(() => {
   if (phase.value !== 'ready' || !wsConnected.value) return false
@@ -355,6 +368,84 @@ function schemeName(key) {
 
 function clamp(value, min, max) {
   return Math.min(max, Math.max(min, value))
+}
+
+function formatTime(seconds) {
+  const value = Math.max(0, Number(seconds) || 0)
+  const minutes = Math.floor(value / 60)
+  const secs = Math.floor(value % 60)
+  const tenths = Math.floor((value - Math.floor(value)) * 10)
+  return `${String(minutes).padStart(2, '0')}:${String(secs).padStart(2, '0')}.${tenths}`
+}
+
+function buildInitialSchedule(durationSec, fps) {
+  const times = [0]
+  const step = 1 / Math.max(1, fps)
+  let t = step
+  while (t < durationSec - 1e-6) {
+    times.push(Number(t.toFixed(6)))
+    t += step
+  }
+  return times
+}
+
+function computeCaptureSize() {
+  if (!originalWidth.value || !originalHeight.value) {
+    captureWidth.value = 0
+    captureHeight.value = 0
+    return
+  }
+  const shortSide = Math.min(originalWidth.value, originalHeight.value)
+  const scale = Math.min(1, settings.resolution / shortSide)
+  captureWidth.value = Math.max(2, Math.round(originalWidth.value * scale))
+  captureHeight.value = Math.max(2, Math.round(originalHeight.value * scale))
+}
+
+function updateScheduleForFps() {
+  const current = frameTimes.value
+  const sentCount = clamp(nextSendIndex, 1, Math.max(1, current.length))
+  const prefix = current.slice(0, sentCount)
+  if (!prefix.length) prefix.push(0)
+  const lastTime = prefix[prefix.length - 1] ?? 0
+  const step = 1 / Math.max(1, settings.fps)
+  let t = lastTime + step
+  while (t < duration.value - 1e-6) {
+    prefix.push(Number(t.toFixed(6)))
+    t += step
+  }
+  frameTimes.value = prefix
+  totalFrames.value = prefix.length
+  if (currentIndex.value > totalFrames.value - 1) {
+    currentIndex.value = totalFrames.value - 1
+  }
+}
+
+function indexForTime(time) {
+  const times = frameTimes.value
+  if (!times.length) return 0
+  let lo = 0
+  let hi = times.length - 1
+  let answer = 0
+  while (lo <= hi) {
+    const mid = Math.floor((lo + hi) / 2)
+    if (times[mid] <= time + 1e-4) {
+      answer = mid
+      lo = mid + 1
+    } else {
+      hi = mid - 1
+    }
+  }
+  return answer
+}
+
+async function waitPumpIdle() {
+  if (pumpPromise) {
+    try {
+      await pumpPromise
+    } catch (error) {
+      // pump errors are logged by startPump
+    }
+  }
 }
 
 function clearOverlay() {
@@ -722,9 +813,11 @@ async function displayFrame(index, options = {}) {
   const target = clamp(Math.round(index), 0, totalFrames.value - 1)
   currentIndex.value = target
   if (seek && visibleVideo.value && visibleVideo.value.readyState >= 1) {
-    const time = target <= 0
-      ? 0
-      : Math.min(Math.max(0, visibleVideo.value.duration - 0.001), target / settings.fps)
+    const frameTime = frameTimes.value[target] ?? 0
+    const time = Math.min(
+      Math.max(0, (visibleVideo.value.duration || duration.value) - 0.001),
+      Math.max(0, frameTime),
+    )
     if (Math.abs(visibleVideo.value.currentTime - time) > 0.004) {
       try {
         visibleVideo.value.currentTime = time
@@ -790,7 +883,7 @@ function togglePlay() {
         playing.value = false
         return
       }
-      const idx = clamp(Math.floor(visibleVideo.value.currentTime * settings.fps), 0, totalFrames.value - 1)
+      const idx = clamp(indexForTime(visibleVideo.value.currentTime), 0, totalFrames.value - 1)
       if (idx !== currentIndex.value) {
         currentIndex.value = idx
         displayFrame(idx, { seek: false })
@@ -893,16 +986,34 @@ function connectWebSocket() {
   })
 }
 
+function maybeFinishStream() {
+  if (phase.value !== 'running' || endStreamSent) return
+  if (!ws || ws.readyState !== WebSocket.OPEN) return
+  const count = frameTimes.value.length
+  if (!count || nextSendIndex < count) return
+  for (let i = 0; i < count; i += 1) {
+    if (!masks.has(i)) return
+  }
+  ws.send(JSON.stringify({ type: 'end_stream' }))
+  endStreamSent = true
+}
+
 function startPump() {
   if (pumpRunning) return
-  pumpFrames().catch((error) => {
+  pumpRunning = true
+  let current = null
+  current = pumpFrames().catch((error) => {
     log(`发送帧失败：${error.message || error}`, 'error')
+  }).finally(() => {
+    if (pumpPromise === current) {
+      pumpRunning = false
+      pumpPromise = null
+    }
   })
+  pumpPromise = current
 }
 
 async function pumpFrames() {
-  if (pumpRunning) return
-  pumpRunning = true
   const token = sessionToken
   try {
     while (true) {
@@ -912,15 +1023,20 @@ async function pumpFrames() {
       const maxIndex = Math.min(totalFrames.value - 1, highestReturned + settings.lead)
       if (nextSendIndex > maxIndex) break
       const index = nextSendIndex
-      nextSendIndex += 1
-      const blob = await frameExtractor.capture(index, settings.fps, targetWidth.value, targetHeight.value)
+      const time = frameTimes.value[index]
+      if (time === undefined) break
+      const width = captureWidth.value
+      const height = captureHeight.value
+      const blob = await frameExtractor.capture(time, width, height)
       if (token !== sessionToken) break
       if (!ws || ws.readyState !== WebSocket.OPEN) break
       const payload = await blob.arrayBuffer()
-      ws.send(encodePacket({ type: 'frame', index, width: targetWidth.value, height: targetHeight.value }, payload))
+      if (token !== sessionToken) break
+      ws.send(encodePacket({ type: 'frame', index, width, height }, payload))
+      nextSendIndex = Math.max(nextSendIndex, index + 1)
     }
   } finally {
-    pumpRunning = false
+    maybeFinishStream()
   }
 }
 
@@ -956,6 +1072,7 @@ function handleMaskPacket(header, payload) {
     displayFrame(frame, { seek: true })
   }
   startPump()
+  maybeFinishStream()
 }
 
 function handleTextMessage(message) {
@@ -1031,6 +1148,11 @@ function resetMediaState() {
   highestReturned = 0
   nextSendIndex = 1
   firstPredictedBlob = null
+  frameTimes.value = []
+  totalFrames.value = 0
+  endStreamSent = false
+  pumpRunning = false
+  pumpPromise = null
   drawToken += 1
   maskLoadToken += 1
   clearOverlay()
@@ -1076,11 +1198,11 @@ async function prepareVideo(file) {
     originalWidth.value = w
     originalHeight.value = h
     duration.value = dur
-    const shortSide = Math.min(w, h)
-    const scale = Math.min(1, settings.resolution / shortSide)
-    targetWidth.value = Math.max(2, Math.round(w * scale))
-    targetHeight.value = Math.max(2, Math.round(h * scale))
-    totalFrames.value = Math.max(1, Math.ceil(dur * settings.fps))
+    computeCaptureSize()
+    targetWidth.value = captureWidth.value
+    targetHeight.value = captureHeight.value
+    frameTimes.value = buildInitialSchedule(dur, settings.fps)
+    totalFrames.value = frameTimes.value.length
     await nextTick()
     if (token !== sessionToken) return
 
@@ -1096,7 +1218,7 @@ async function prepareVideo(file) {
       }
     }
     setupCanvases()
-    const firstBlob = await frameExtractor.capture(0, settings.fps, targetWidth.value, targetHeight.value)
+    const firstBlob = await frameExtractor.capture(0, captureWidth.value, captureHeight.value)
     if (token !== sessionToken) return
     await connectWebSocket()
     if (token !== sessionToken) {
@@ -1190,19 +1312,104 @@ async function confirmMask() {
     phase.value = 'running'
     log('已确认首帧掩码，等待后端逐帧返回结果…', 'ok')
     displayFrame(0, { seek: false })
+    maybeFinishStream()
   } catch (error) {
     log(`确认掩码失败：${error.message || error}`, 'error')
   }
 }
 
+async function resendFirstFrameForResolution() {
+  const token = sessionToken
+  if (!frameExtractor || !ws || ws.readyState !== WebSocket.OPEN) return
+  const oldW = targetWidth.value
+  const oldH = targetHeight.value
+  const newW = captureWidth.value
+  const newH = captureHeight.value
+  if (newW === oldW && newH === oldH) return
+  releaseBitmaps()
+  masks = new Map()
+  receivedCount.value = 0
+  currentIndex.value = 0
+  highestReturned = 0
+  nextSendIndex = 1
+  endStreamSent = false
+  firstPredictedBlob = null
+  clearOverlay()
+  if (promptPoint.value && oldW && oldH) {
+    promptPoint.value = [
+      Math.round(promptPoint.value[0] * (newW / oldW)),
+      Math.round(promptPoint.value[1] * (newH / oldH)),
+    ]
+  }
+  if (promptBox.value && oldW && oldH) {
+    const [x0, y0, x1, y1] = promptBox.value
+    promptBox.value = [
+      x0 * (newW / oldW),
+      y0 * (newH / oldH),
+      x1 * (newW / oldW),
+      y1 * (newH / oldH),
+    ]
+  }
+  targetWidth.value = newW
+  targetHeight.value = newH
+  setupCanvases()
+  clearMaskCanvas()
+  const firstBlob = await frameExtractor.capture(0, newW, newH)
+  if (token !== sessionToken) return
+  const firstPayload = await firstBlob.arrayBuffer()
+  if (token !== sessionToken) return
+  ws.send(encodePacket({
+    type: 'first_frame',
+    width: newW,
+    height: newH,
+    total_frames: totalFrames.value,
+    fps: settings.fps,
+  }, firstPayload))
+  renderReadyOverlay()
+  log(`首帧分辨率已更新为 ${newW}×${newH}，已重新发送首帧`)
+}
+
 async function applySettings(nextSettings) {
+  const active = ['ready', 'warming', 'editing', 'running'].includes(phase.value)
+  if (videoFile.value && active) {
+    await waitPumpIdle()
+  }
+  const old = { fps: settings.fps, resolution: settings.resolution, lead: settings.lead }
+  const fpsChanged = nextSettings.fps !== old.fps
+  const resolutionChanged = nextSettings.resolution !== old.resolution
+  const leadChanged = nextSettings.lead !== old.lead
   settings.fps = nextSettings.fps
   settings.resolution = nextSettings.resolution
   settings.lead = nextSettings.lead
   showSettings.value = false
   log(`设置已更新：${settings.fps} fps · ${settings.resolution}P · 领先 ${settings.lead} 帧`)
-  if (videoFile.value) {
-    await resetSessionAndReconnect()
+  if (!videoFile.value) return
+  if (phase.value === 'done') {
+    log('当前会话已完成的帧保持不变，不会重新推理', 'info')
+    return
+  }
+  if (!active) return
+  computeCaptureSize()
+  if (fpsChanged) {
+    updateScheduleForFps()
+    log(`帧率已切换为 ${settings.fps} fps，已发送/推理过的帧保持不变`, 'info')
+  }
+  if (resolutionChanged && phase.value === 'ready') {
+    await resendFirstFrameForResolution()
+  }
+  if (phase.value === 'editing' || phase.value === 'running') {
+    if (endStreamSent && nextSendIndex < frameTimes.value.length) {
+      if (ws && ws.readyState === WebSocket.OPEN) {
+        ws.send(JSON.stringify({ type: 'reopen_stream' }))
+      }
+      endStreamSent = false
+    }
+    if (leadChanged || fpsChanged || resolutionChanged) {
+      startPump()
+      maybeFinishStream()
+    }
+  } else if (phase.value === 'ready') {
+    renderReadyOverlay()
   }
 }
 

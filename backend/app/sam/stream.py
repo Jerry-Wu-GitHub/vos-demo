@@ -1,7 +1,8 @@
 """Incremental frame storage and lazy video loaders for live VOS sessions."""
 from functools import lru_cache
 from pathlib import Path
-from threading import Event, Lock
+import threading
+import time
 from unittest.mock import patch
 
 import numpy as np
@@ -15,60 +16,102 @@ class SessionCancelled(Exception):
 
 
 class FrameStore:
-    def __init__(self, root, total_frames, width, height):
+    """Growing frame stream; supports changing sampling rate mid-session."""
+
+    def __init__(self, root, total_frames, width, height, capacity=None):
         self.root = Path(root)
         self.root.mkdir(parents=True, exist_ok=True)
         self.total_frames = int(total_frames)
+        self.capacity = max(int(capacity or total_frames), int(total_frames), 1)
         self.width = int(width)
         self.height = int(height)
-        self.paths = [self.root / f"{i:05d}.jpg" for i in range(self.total_frames)]
-        self.events = [Event() for _ in range(self.total_frames)]
-        self.written = [False] * self.total_frames
-        self.lock = Lock()
-        self.closed = Event()
+        self.paths = []
+        self.written = []
+        self.max_written = -1
+        self.cond = threading.Condition()
+        self.closed = False
+        self.end_requested = False
+
+    def _ensure_index(self, index):
+        while len(self.written) <= index:
+            i = len(self.written)
+            self.paths.append(self.root / f"{i:05d}.jpg")
+            self.written.append(False)
 
     def write_frame(self, index, data):
         index = int(index)
-        if index < 0 or index >= self.total_frames:
+        if index < 0:
             return False
-        with self.lock:
+        with self.cond:
+            if self.closed:
+                raise SessionCancelled()
+            self._ensure_index(index)
             if self.written[index]:
                 return True
-            if self.closed.is_set():
-                raise SessionCancelled()
             path = self.paths[index]
             tmp = path.with_suffix(".tmp")
             tmp.write_bytes(data)
             tmp.replace(path)
             self.written[index] = True
-            self.events[index].set()
+            if index > self.max_written:
+                self.max_written = index
+            self.cond.notify_all()
         return True
 
     def has_frame(self, index):
         index = int(index)
-        return 0 <= index < self.total_frames and self.written[index]
+        with self.cond:
+            return 0 <= index < len(self.written) and self.written[index]
 
     def wait_frame(self, index, timeout=None):
-        if index < 0 or index >= self.total_frames:
+        if index < 0:
             raise IndexError(index)
-        event = self.events[index]
-        elapsed = 0.0
-        while True:
-            if self.closed.is_set():
-                raise SessionCancelled()
-            if event.wait(0.2):
-                if self.closed.is_set():
+        deadline = time.monotonic() + timeout if timeout is not None else None
+        with self.cond:
+            while True:
+                if self.closed:
                     raise SessionCancelled()
-                return self.paths[index]
-            if timeout is not None:
-                elapsed += 0.2
-                if elapsed >= timeout:
-                    raise TimeoutError(f"frame {index} not received")
+                if index < len(self.written) and self.written[index]:
+                    if self.closed:
+                        raise SessionCancelled()
+                    return self.paths[index]
+                if deadline is not None:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise TimeoutError(f"frame {index} not received")
+                    self.cond.wait(min(0.2, max(0.005, remaining)))
+                else:
+                    self.cond.wait(0.2)
+
+    def wait_for_frame_or_end(self, index):
+        with self.cond:
+            while True:
+                if self.closed:
+                    raise SessionCancelled()
+                if index < len(self.written) and self.written[index]:
+                    return True
+                if self.end_requested and index > self.max_written:
+                    return False
+                self.cond.wait(0.2)
+
+    def mark_end(self):
+        with self.cond:
+            self.end_requested = True
+            self.cond.notify_all()
+
+    def reopen(self):
+        with self.cond:
+            self.end_requested = False
+            self.cond.notify_all()
+
+    def frame_count(self):
+        with self.cond:
+            return self.max_written + 1
 
     def close(self):
-        self.closed.set()
-        for event in self.events:
-            event.set()
+        with self.cond:
+            self.closed = True
+            self.cond.notify_all()
 
     def cleanup(self):
         self.close()
@@ -99,7 +142,7 @@ class LazyFrames:
         return self.decode(index)
 
     def __len__(self):
-        return self.store.total_frames
+        return self.store.capacity
 
 
 def init_stream_state_sam2(model, store):

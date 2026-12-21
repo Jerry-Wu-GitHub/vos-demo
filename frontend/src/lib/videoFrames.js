@@ -83,10 +83,9 @@ export class FrameExtractor {
     }
   }
 
-  capture(index, fps, width, height, mime = 'image/jpeg', quality = 0.86) {
+  capture(time, width, height, mime = 'image/jpeg', quality = 0.86) {
     const task = async () => {
-      const time = index <= 0 ? 0 : index / fps
-      await this.seek(time)
+      await this.seek(time <= 0 ? 0 : time)
       this.canvas.width = width
       this.canvas.height = height
       this.ctx.drawImage(this.video, 0, 0, width, height)
