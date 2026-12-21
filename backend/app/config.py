@@ -6,13 +6,20 @@ from pathlib import Path
 import tempfile
 from typing import Optional
 
-from dotenv import load_dotenv
+from dotenv import dotenv_values, load_dotenv
 
 BACKEND_DIR = Path(__file__).resolve().parent.parent
 PROJECT_DIR = BACKEND_DIR.parent
 
-load_dotenv(BACKEND_DIR / ".env")
-load_dotenv(PROJECT_DIR / ".env")
+for _dotenv_path in (BACKEND_DIR / ".env", PROJECT_DIR / ".env"):
+    if _dotenv_path.exists():
+        _values = dotenv_values(_dotenv_path)
+        # The host shell may predefine generic names like PORT for its own services;
+        # explicit project .env values for the listening address take precedence.
+        for _key in ("HOST", "PORT"):
+            if _values.get(_key):
+                os.environ[_key] = str(_values[_key])
+        load_dotenv(_dotenv_path)
 
 
 def _env_str(name: str, default: str = "") -> str:
