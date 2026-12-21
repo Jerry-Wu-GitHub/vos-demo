@@ -1066,7 +1066,7 @@ async function prepareVideo(file) {
   try {
     await frameExtractor.load(url)
     if (token !== sessionToken) return
-    const probe = extractVideo.value
+    const probe = frameExtractor.video
     const w = probe.videoWidth
     const h = probe.videoHeight
     const dur = probe.duration

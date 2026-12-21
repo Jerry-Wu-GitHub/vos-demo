@@ -297,6 +297,10 @@ class ClientSession:
             self.manager.ensure(base_key)
             if not self._alive(gen):
                 return
+            self._send_status("warming_sam3", "正在预热 SAM3 首帧分割模型…")
+            self.manager.ensure("sam3_image")
+            if not self._alive(gen):
+                return
             self.outbox.send_text_threadsafe({
                 "type": "warmup_complete",
                 "model": base_key,

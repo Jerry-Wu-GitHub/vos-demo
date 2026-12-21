@@ -3,3 +3,5 @@ uvicorn[standard]>=0.29
 python-dotenv>=1.0
 pillow>=10
 numpy>=1.26
+pycocotools>=2.0
+ftfy>=6.0
