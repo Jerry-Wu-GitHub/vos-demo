@@ -33,7 +33,7 @@
       </div>
       <footer class="modal-foot">
         <button class="btn ghost" type="button" @click="$emit('close')">取消</button>
-        <button class="btn primary" type="button" @click="apply">应用并重置会话</button>
+        <button class="btn primary" type="button" @click="apply">应用设置</button>
       </footer>
     </div>
   </div>
