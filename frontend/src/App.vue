@@ -89,19 +89,25 @@
           <h3>模型配置</h3>
           <label class="field">
             <span>基模</span>
-            <select v-model="baseModel" :disabled="!['empty', 'ready'].includes(phase)">
+            <select v-model="baseModel">
               <option v-for="item in baseModels" :key="item.value" :value="item.value">{{ item.label }}</option>
             </select>
           </label>
           <label class="field">
             <span>优化方案</span>
-            <select v-model="scheme" :disabled="!['empty', 'ready'].includes(phase)">
+            <select v-model="scheme">
               <option v-for="item in schemes" :key="item.value" :value="item.value">{{ item.label }}</option>
             </select>
           </label>
           <div class="summary-line">
             传输：{{ settings.fps }} fps · {{ settings.resolution }}P · 领先 {{ settings.lead }} 帧
           </div>
+          <button v-if="canRerun" class="btn primary wide" type="button" @click="rerunWithMask">
+            用相同首帧掩码重新推理
+          </button>
+          <small v-if="canRerun" class="hint">
+            当前基模或优化方案与上次推理不同，将新开会话并复用已确认的首帧掩码。
+          </small>
         </section>
 
         <section class="panel-card">
@@ -282,7 +288,11 @@ const duration = ref(0)
 const currentIndex = ref(0)
 const receivedCount = ref(0)
 const playing = ref(false)
+const runBaseModel = ref('')
+const runScheme = ref('')
+const hasConfirmedMask = ref(false)
 
+let confirmedMaskBlob = null
 let ws = null
 let wsGeneration = 0
 let sessionToken = 0
@@ -322,6 +332,10 @@ const phaseLabel = computed(() => phaseLabels[phase.value] || phase.value)
 const progressPercent = computed(() => {
   if (!totalFrames.value) return 0
   return Math.min(100, Math.round((receivedCount.value / totalFrames.value) * 100))
+})
+const canRerun = computed(() => {
+  if (!videoFile.value || !hasConfirmedMask.value || !runBaseModel.value) return false
+  return baseModel.value !== runBaseModel.value || scheme.value !== runScheme.value
 })
 const timelineLabel = computed(() => {
   const times = frameTimes.value
@@ -1203,6 +1217,10 @@ function resetMediaState() {
   highestReturned = 0
   nextSendIndex = 1
   firstPredictedBlob = null
+  confirmedMaskBlob = null
+  hasConfirmedMask.value = false
+  runBaseModel.value = ''
+  runScheme.value = ''
   brushHover = null
   frameTimes.value = []
   totalFrames.value = 0
@@ -1332,6 +1350,8 @@ async function startSession() {
       prompt.mask_png_base64 = await blobToBase64(blob)
     }
     if (token !== sessionToken) return
+    runBaseModel.value = baseModel.value
+    runScheme.value = scheme.value
     phase.value = 'warming'
     warmingText.value = '正在预热模型…'
     clearOverlay()
@@ -1358,6 +1378,8 @@ async function confirmMask() {
     const blob = await exportMaskBlob()
     if (token !== sessionToken) return
     const payload = await blob.arrayBuffer()
+    confirmedMaskBlob = blob
+    hasConfirmedMask.value = true
     masks.set(0, blob)
     clearCacheEntry(0)
     receivedCount.value = masks.size
@@ -1372,6 +1394,70 @@ async function confirmMask() {
     maybeFinishStream()
   } catch (error) {
     log(`确认掩码失败：${error.message || error}`, 'error')
+  }
+}
+
+async function rerunWithMask() {
+  if (!canRerun.value || !confirmedMaskBlob || !videoFile.value) return
+  const maskBlob = confirmedMaskBlob
+  const newBase = baseModel.value
+  const newScheme = scheme.value
+  const token = ++sessionToken
+  pausePlayback()
+  closeWebSocket()
+  resetMediaState()
+  runBaseModel.value = newBase
+  runScheme.value = newScheme
+  confirmedMaskBlob = maskBlob
+  hasConfirmedMask.value = true
+  frameTimes.value = buildInitialSchedule(duration.value, settings.fps)
+  totalFrames.value = frameTimes.value.length
+  currentIndex.value = 0
+  highestReturned = 0
+  nextSendIndex = 1
+  masks = new Map()
+  masks.set(0, maskBlob)
+  receivedCount.value = 1
+  resetMaskCanvas()
+  clearOverlay()
+  phase.value = 'warming'
+  log(`使用相同首帧掩码重新推理：${baseModelName(newBase)} · ${schemeName(newScheme)}`, 'ok')
+  try {
+    if (!frameExtractor) throw new Error('视频帧提取器未就绪')
+    const firstBlob = await frameExtractor.capture(0, targetWidth.value, targetHeight.value)
+    if (token !== sessionToken) return
+    await connectWebSocket()
+    if (token !== sessionToken) {
+      closeWebSocket()
+      return
+    }
+    const firstPayload = await firstBlob.arrayBuffer()
+    if (token !== sessionToken) return
+    ws.send(encodePacket({
+      type: 'first_frame',
+      width: targetWidth.value,
+      height: targetHeight.value,
+      total_frames: totalFrames.value,
+      fps: settings.fps,
+    }, firstPayload))
+    const maskPayload = await maskBlob.arrayBuffer()
+    if (token !== sessionToken) return
+    ws.send(encodePacket({
+      type: 'start_with_mask',
+      base_model: newBase,
+      scheme: newScheme,
+      width: targetWidth.value,
+      height: targetHeight.value,
+    }, maskPayload))
+    phase.value = 'running'
+    displayFrame(0, { seek: true })
+    startPump()
+    maybeFinishStream()
+  } catch (error) {
+    if (token !== sessionToken) return
+    closeWebSocket()
+    phase.value = 'error'
+    log(`重新推理失败：${error.message || error}`, 'error')
   }
 }
 

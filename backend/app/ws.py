@@ -222,6 +222,8 @@ class ClientSession:
             await self.handle_frame(header, payload)
         elif msg_type == "confirm_mask":
             await self.handle_confirm_mask(header, payload)
+        elif msg_type == "start_with_mask":
+            await self.handle_start_with_mask(header, payload)
         else:
             await self.outbox.send_text({"type": "error", "message": f"unknown binary message: {msg_type}"})
 
@@ -273,6 +275,77 @@ class ClientSession:
             pass
         except Exception:
             logger.exception("failed to store frame %s", index)
+
+    async def handle_start_with_mask(self, header, payload):
+        phase = self._get_phase()
+        store = self.store
+        if store is None or phase != "first_frame":
+            await self.outbox.send_text({"type": "error", "message": "当前会话不能直接使用首帧掩码开始推理"})
+            return
+        base_key = header.get("base_model")
+        scheme = header.get("scheme")
+        if base_key not in BASE_MODEL_LABELS:
+            await self.outbox.send_text({"type": "error", "message": "不支持的基模"})
+            return
+        if scheme not in SCHEME_LABELS:
+            await self.outbox.send_text({"type": "error", "message": "不支持的优化方案"})
+            return
+        try:
+            mask = decode_mask_png(payload, store.width, store.height)
+            labels = (mask > 127).astype("uint8")
+            if not bool(labels.any()):
+                await self.outbox.send_text({"type": "error", "message": "首帧掩码不能为空"})
+                return
+        except Exception as exc:
+            await self.outbox.send_text({"type": "error", "message": f"掩码解析失败：{exc}"})
+            return
+        with self.state_lock:
+            conflict = self.phase != "first_frame"
+            if not conflict:
+                self.base_key = base_key
+                self.scheme = scheme
+                self.phase = "warming"
+                gen = self.gen
+        if conflict:
+            await self.outbox.send_text({"type": "error", "message": "当前会话不能直接使用首帧掩码开始推理"})
+            return
+        self._spawn(self._worker_start_with_mask, gen, store, base_key, scheme, labels)
+
+    def _worker_start_with_mask(self, gen, store, base_key, scheme, first_mask):
+        inference_started = False
+        try:
+            label = BASE_MODEL_LABELS[base_key]
+            self._send_status("warming_model", f"正在预热模型：{label}")
+            self.manager.ensure(base_key)
+            if not self._alive(gen):
+                return
+            self.outbox.send_text_threadsafe({
+                "type": "warmup_complete",
+                "model": base_key,
+                "label": label,
+            })
+            self._send_status("inference_started", "使用已确认首帧掩码重新推理")
+            with self.state_lock:
+                if self.gen == gen:
+                    self.phase = "running"
+            inference_started = True
+            self._worker_inference(gen, store, base_key, scheme, first_mask)
+        except Exception as exc:
+            logger.exception("start_with_mask failed")
+            if self._alive(gen):
+                self._send_error(f"重新推理失败：{exc}")
+                self._set_phase("failed")
+            if not inference_started:
+                try:
+                    store.cleanup()
+                except Exception:
+                    pass
+        finally:
+            if not inference_started and not self._alive(gen):
+                try:
+                    store.cleanup()
+                except Exception:
+                    pass
 
     def handle_start(self, payload):
         phase = self._get_phase()
