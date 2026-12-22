@@ -209,8 +209,8 @@ import { FrameExtractor, waitForEvent } from './lib/videoFrames.js'
 
 const baseModels = [
   { value: 'sam2_tiny', label: 'SAM2.1-Tiny' },
-  { value: 'sam2_base', label: 'SAM2.1-Base' },
   { value: 'sam2_small', label: 'SAM2.1-Small' },
+  { value: 'sam2_base', label: 'SAM2.1-Base' },
   { value: 'sam2_large', label: 'SAM2.1-Large' },
   { value: 'sam2_large_rcms', label: 'SAM2.1-Large + RCMS' },
   { value: 'sam3', label: 'SAM3' },
