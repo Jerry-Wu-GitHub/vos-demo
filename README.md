@@ -17,7 +17,7 @@
 - 后端统一使用 SAM3 完成首帧分割；用户可擦除/添加掩码，确认后按所选模型和方案逐帧推理并实时回传掩码。
 - 前端按领先帧数限流推送后续帧（默认 3 帧）：后端返回第 `t` 帧后，前端最多发送到第 `t + lead` 帧。
 - 推理完成后可拖动进度条或播放回放，视频保持原分辨率显示；进度条旁同时显示当前帧编号与时间。
-- 模型空闲释放：某个模型完成推理后若 `MODEL_IDLE_TIMEOUT_SECONDS`（默认 60 秒）内不再推理，则卸载该模型并释放显存。
+- 模型空闲释放：某个模型完成推理后若 `MODEL_IDLE_TIMEOUT_SECONDS`（默认 180 秒，即 3 分钟）内不再推理，则卸载该模型并释放显存。
 
 ## 目录结构
 
@@ -91,7 +91,7 @@ npm run build
 | --- | --- | --- |
 | `HOST` | `0.0.0.0` | 后端监听地址 |
 | `PORT` | `2026` | 后端监听端口 |
-| `MODEL_IDLE_TIMEOUT_SECONDS` | `60` | 模型空闲释放时间（秒） |
+| `MODEL_IDLE_TIMEOUT_SECONDS` | `180` | 模型空闲释放时间（秒，默认 3 分钟） |
 | `SESSION_DIR` | 系统临时目录下 `vos-demo-sessions` | 会话帧缓存目录 |
 | `SAM2_CODE_DIR` | 无 | 官方 SAM 2 源码根目录 |
 | `SAM2_TINY_CONFIG` | `configs/sam2.1/sam2.1_hiera_t.yaml` | Tiny 配置 |

@@ -90,7 +90,7 @@ def get_settings() -> Settings:
         host=_env_str("HOST", "0.0.0.0"),
         port=_env_int("PORT", 2026),
         idle_timeout_seconds=_env_int(
-            "MODEL_IDLE_TIMEOUT_SECONDS", _env_int("MODEL_IDLE_TIMEOUT", 60)
+            "MODEL_IDLE_TIMEOUT_SECONDS", _env_int("MODEL_IDLE_TIMEOUT", 180)
         ),
         session_dir=_env_path("SESSION_DIR", session_default),
         frontend_dist_dir=_env_path("FRONTEND_DIST_DIR", PROJECT_DIR / "frontend" / "dist"),
