@@ -6,13 +6,13 @@
 
 - 拖拽上传视频；前端按设定帧率抽帧（默认 6 fps），并在原分辨率较大时降采样后逐帧发送给后端。
 - 设置面板支持调整发送帧率、发送分辨率与领先帧数；修改后立即作用于当前会话，帧率变化仅影响后续尚未发送/推理的部分，已推理结果保留不重算。
-- 基模选择：`SAM2.1-Small`、`SAM2.1-Large`、`SAM2.1-Large + RCMS`、`SAM3`。
-- 优化方案选择：
-  - `Base（无优化）`
-  - `Appearance（SparseAppearance）`
-  - `Coverage（AtlasCoverage）`
-  - `Coverage + EMP（AtlasLayered）`
-  - `Hybrid + EMP（LayerAppearance）`
+- 基模选择：`SAM2.1-Tiny`、`SAM2.1-Base`、`SAM2.1-Small`、`SAM2.1-Large`、`SAM2.1-Large + RCMS`、`SAM3`。
+- 优化方案选择（与最新论文命名统一）：
+  - `Baseline`
+  - `Lite`
+  - `Coverage`
+  - `Coverage + EMP`
+  - `Full`
 - 首帧提示支持：点、框、分割掩码、自然语言。
 - 后端统一使用 SAM3 完成首帧分割；用户可擦除/添加掩码，确认后按所选模型和方案逐帧推理并实时回传掩码。
 - 前端按领先帧数限流推送后续帧（默认 3 帧）：后端返回第 `t` 帧后，前端最多发送到第 `t + lead` 帧。
@@ -36,8 +36,8 @@ backend/
     protocol.py           二进制消息封包
     sam/
       engine.py           流式推理引擎与各优化方案
-      bank.py             Bank 记忆策略（含 SparseAppearance / RCMS）
-      memory.py           AtlasCoverage / AtlasLayered / LayerAppearance
+      bank.py             Bank 记忆策略（含 Lite / RCMS）
+      memory.py           Coverage / Coverage + EMP / Full
       signals.py          物体描述符与质量信号
       stream.py           帧缓存、懒加载与 SAM2/SAM3 状态初始化
   vendor/
@@ -61,7 +61,7 @@ frontend/
 2. 准备模型与代码路径：
 
    - 将官方 SAM 2 代码目录（包含 `sam2/` 包）配置为 `SAM2_CODE_DIR`。
-   - 将 SAM2.1 Small/Large、RCMS 权重与 SAM3 权重路径写入 `backend/.env`（参考 `backend/.env.example`）。
+   - 将 SAM2.1 Tiny/Base/Small/Large、RCMS 权重与 SAM3 权重路径写入 `backend/.env`（参考 `backend/.env.example`）。
    - 项目已内置 `backend/vendor/sam3`，运行时自动加入 `sys.path`。
 
 3. 启动：
@@ -94,6 +94,10 @@ npm run build
 | `MODEL_IDLE_TIMEOUT_SECONDS` | `60` | 模型空闲释放时间（秒） |
 | `SESSION_DIR` | 系统临时目录下 `vos-demo-sessions` | 会话帧缓存目录 |
 | `SAM2_CODE_DIR` | 无 | 官方 SAM 2 源码根目录 |
+| `SAM2_TINY_CONFIG` | `configs/sam2.1/sam2.1_hiera_t.yaml` | Tiny 配置 |
+| `SAM2_TINY_CKPT` | 无 | Tiny 权重 |
+| `SAM2_BASE_CONFIG` | `configs/sam2.1/sam2.1_hiera_b+.yaml` | Base 配置 |
+| `SAM2_BASE_CKPT` | 无 | Base 权重 |
 | `SAM2_SMALL_CONFIG` | `configs/sam2.1/sam2.1_hiera_s.yaml` | Small 配置 |
 | `SAM2_SMALL_CKPT` | 无 | Small 权重 |
 | `SAM2_LARGE_CONFIG` | `configs/sam2.1/sam2.1_hiera_l.yaml` | Large 配置 |
@@ -107,14 +111,14 @@ npm run build
 
 ## 模型与方案说明
 
-- `Base（无优化）`：
-  - SAM2.1 Small/Large 使用原生记忆读取策略；
+- `Baseline`：
+  - SAM2.1 Tiny/Base/Small/Large 使用原生记忆读取策略；
   - `SAM2.1-Large + RCMS` 在 native 读取基础上启用 RCMS 消失检测与高质量历史帧提升（默认最多 4 帧、质量阈值 0.6）；
   - SAM3 使用官方内置记忆选择传播。
-- `Appearance（SparseAppearance）`：最近 3 帧 + 外观历史库最近保留的 3 帧（SparseAppearance）。
-- `Coverage（AtlasCoverage）`：覆盖多样性归档 + 最近 3 帧（AtlasCoverage）。
-- `Coverage + EMP（AtlasLayered）`：覆盖归档 + 风险过滤与事件边界保护（AtlasLayered）。
-- `Hybrid + EMP（LayerAppearance）`：事件边界保护 + 外观/覆盖均值归档（LayerAppearance）。
+- `Lite`：最近 3 帧 + 外观历史库最近保留的 3 帧（Appearance）。
+- `Coverage`：覆盖多样性归档 + 最近 3 帧。
+- `Coverage + EMP`：覆盖归档 + 风险过滤与事件边界保护。
+- `Full`：事件边界保护 + 外观/覆盖均值归档（Hybrid + EMP）。
 
 ## WebSocket 协议简述
 

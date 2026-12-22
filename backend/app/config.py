@@ -65,6 +65,10 @@ class Settings:
     frontend_dist_dir: Path
 
     sam2_code_dir: Optional[str]
+    sam2_tiny_config: str
+    sam2_tiny_ckpt: str
+    sam2_base_config: str
+    sam2_base_ckpt: str
     sam2_small_config: str
     sam2_small_ckpt: str
     sam2_large_config: str
@@ -91,6 +95,10 @@ def get_settings() -> Settings:
         session_dir=_env_path("SESSION_DIR", session_default),
         frontend_dist_dir=_env_path("FRONTEND_DIST_DIR", PROJECT_DIR / "frontend" / "dist"),
         sam2_code_dir=_env_str("SAM2_CODE_DIR") or None,
+        sam2_tiny_config=_env_str("SAM2_TINY_CONFIG", "configs/sam2.1/sam2.1_hiera_t.yaml"),
+        sam2_tiny_ckpt=_env_str("SAM2_TINY_CKPT"),
+        sam2_base_config=_env_str("SAM2_BASE_CONFIG", "configs/sam2.1/sam2.1_hiera_b+.yaml"),
+        sam2_base_ckpt=_env_str("SAM2_BASE_CKPT"),
         sam2_small_config=_env_str("SAM2_SMALL_CONFIG", "configs/sam2.1/sam2.1_hiera_s.yaml"),
         sam2_small_ckpt=_env_str("SAM2_SMALL_CKPT"),
         sam2_large_config=_env_str("SAM2_LARGE_CONFIG", "configs/sam2.1/sam2.1_hiera_l.yaml"),

@@ -208,17 +208,19 @@ import { blobToBase64, decodePacket, encodePacket } from './lib/protocol.js'
 import { FrameExtractor, waitForEvent } from './lib/videoFrames.js'
 
 const baseModels = [
+  { value: 'sam2_tiny', label: 'SAM2.1-Tiny' },
+  { value: 'sam2_base', label: 'SAM2.1-Base' },
   { value: 'sam2_small', label: 'SAM2.1-Small' },
   { value: 'sam2_large', label: 'SAM2.1-Large' },
   { value: 'sam2_large_rcms', label: 'SAM2.1-Large + RCMS' },
   { value: 'sam3', label: 'SAM3' },
 ]
 const schemes = [
-  { value: 'base', label: 'Base（无优化）' },
-  { value: 'appearance', label: 'Appearance（SparseAppearance）' },
-  { value: 'coverage', label: 'Coverage（AtlasCoverage）' },
-  { value: 'coverage_emp', label: 'Coverage + EMP（AtlasLayered）' },
-  { value: 'hybrid_emp', label: 'Hybrid + EMP（LayerAppearance）' },
+  { value: 'base', label: 'Baseline' },
+  { value: 'appearance', label: 'Lite' },
+  { value: 'coverage', label: 'Coverage' },
+  { value: 'coverage_emp', label: 'Coverage + EMP' },
+  { value: 'hybrid_emp', label: 'Full' },
 ]
 const promptModes = [
   { value: 'point', label: '点' },

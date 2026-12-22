@@ -68,7 +68,15 @@ class ModelManager:
         from sam2.build_sam import build_sam2_video_predictor
 
         overrides = []
-        if key == "sam2_small":
+        if key == "sam2_tiny":
+            cfg = self.settings.sam2_tiny_config
+            ckpt = self.settings.sam2_tiny_ckpt
+            self._check_file(ckpt, "SAM2_TINY_CKPT")
+        elif key == "sam2_base":
+            cfg = self.settings.sam2_base_config
+            ckpt = self.settings.sam2_base_ckpt
+            self._check_file(ckpt, "SAM2_BASE_CKPT")
+        elif key == "sam2_small":
             cfg = self.settings.sam2_small_config
             ckpt = self.settings.sam2_small_ckpt
             self._check_file(ckpt, "SAM2_SMALL_CKPT")
@@ -139,7 +147,7 @@ class ModelManager:
 
     def _load(self, key: str):
         t0 = time.time()
-        if key in ("sam2_small", "sam2_large", "sam2_large_rcms"):
+        if key in ("sam2_tiny", "sam2_base", "sam2_small", "sam2_large", "sam2_large_rcms"):
             value = self._load_sam2(key)
             kind = "sam2"
         elif key == "sam3":

@@ -1,4 +1,6 @@
 BASE_MODEL_LABELS = {
+    "sam2_tiny": "SAM2.1-Tiny",
+    "sam2_base": "SAM2.1-Base",
     "sam2_small": "SAM2.1-Small",
     "sam2_large": "SAM2.1-Large",
     "sam2_large_rcms": "SAM2.1-Large + RCMS",
@@ -6,9 +8,9 @@ BASE_MODEL_LABELS = {
 }
 
 SCHEME_LABELS = {
-    "base": "Base（无优化）",
-    "appearance": "Appearance（SparseAppearance）",
-    "coverage": "Coverage（AtlasCoverage）",
-    "coverage_emp": "Coverage + EMP（AtlasLayered）",
-    "hybrid_emp": "Hybrid + EMP（LayerAppearance）",
+    "base": "Baseline",
+    "appearance": "Lite",
+    "coverage": "Coverage",
+    "coverage_emp": "Coverage + EMP",
+    "hybrid_emp": "Full",
 }
