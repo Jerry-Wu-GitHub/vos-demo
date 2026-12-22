@@ -46,6 +46,7 @@
                 @pointermove="onCanvasPointerMove"
                 @pointerup="onCanvasPointerUp"
                 @pointercancel="onCanvasPointerUp"
+                @pointerleave="onCanvasPointerLeave"
               ></canvas>
               <div v-if="phase === 'preparing'" class="stage-cover">正在载入视频…</div>
               <div v-if="phase === 'warming'" class="stage-badge">{{ warmingText }}</div>
@@ -201,7 +202,7 @@
 </template>
 
 <script setup>
-import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import SettingsModal from './components/SettingsModal.vue'
 import { blobToBase64, decodePacket, encodePacket } from './lib/protocol.js'
 import { FrameExtractor, waitForEvent } from './lib/videoFrames.js'
@@ -301,6 +302,7 @@ let pumpPromise = null
 let endStreamSent = false
 let firstPredictedBlob = null
 let pointerState = null
+let brushHover = null
 let drawToken = 0
 let maskLoadToken = 0
 let rafId = 0
@@ -522,12 +524,41 @@ function drawTintedMask() {
   ctx.restore()
 }
 
+function brushVisible() {
+  return phase.value === 'editing' || (phase.value === 'ready' && promptMode.value === 'mask')
+}
+
+function drawBrushCursor(ctx) {
+  if (!ctx || !brushHover || !brushVisible()) return
+  const [x, y] = brushHover
+  const radius = Math.max(2, brushSize.value / 2)
+  const color = brushErase.value ? 'rgb(255, 92, 122)' : 'rgb(77, 208, 225)'
+  const fill = brushErase.value ? 'rgba(255, 92, 122, 0.18)' : 'rgba(77, 208, 225, 0.18)'
+  ctx.save()
+  ctx.beginPath()
+  ctx.arc(x, y, radius, 0, Math.PI * 2)
+  ctx.fillStyle = fill
+  ctx.fill()
+  ctx.lineWidth = 4
+  ctx.strokeStyle = 'rgba(0, 0, 0, 0.55)'
+  ctx.stroke()
+  ctx.lineWidth = 2
+  ctx.strokeStyle = color
+  ctx.stroke()
+  ctx.beginPath()
+  ctx.arc(x, y, Math.max(1.5, Math.min(3, radius / 4)), 0, Math.PI * 2)
+  ctx.fillStyle = color
+  ctx.fill()
+  ctx.restore()
+}
+
 function renderReadyOverlay() {
   const ctx = ensureOverlayCtx()
   if (!ctx) return
   clearOverlay()
   if (promptMode.value === 'mask') {
     if (maskHasContent.value) drawTintedMask()
+    drawBrushCursor(ctx)
     return
   }
   if (promptMode.value === 'point' && promptPoint.value) {
@@ -568,6 +599,7 @@ function renderReadyOverlay() {
 function renderMaskEditingOverlay() {
   clearOverlay()
   drawTintedMask()
+  drawBrushCursor(ensureOverlayCtx())
 }
 
 function renderOverlay() {
@@ -636,6 +668,7 @@ function setPromptMode(mode) {
   if (promptLocked.value) return
   promptMode.value = mode
   pointerState = null
+  brushHover = null
   renderReadyOverlay()
 }
 
@@ -677,6 +710,7 @@ function onCanvasPointerDown(event) {
     // ignore
   }
   const [x, y] = eventToCanvas(event)
+  brushHover = [x, y]
   if (phase.value === 'ready') {
     if (promptMode.value === 'point') {
       promptPoint.value = [Math.round(x), Math.round(y)]
@@ -706,8 +740,14 @@ function onCanvasPointerDown(event) {
 }
 
 function onCanvasPointerMove(event) {
-  if (!pointerState) return
   const [x, y] = eventToCanvas(event)
+  if (brushVisible()) {
+    brushHover = [x, y]
+    if (!pointerState) {
+      renderMaskEditingOverlay()
+    }
+  }
+  if (!pointerState) return
   if (pointerState.type === 'box') {
     pointerState.end = [x, y]
     promptBox.value = [pointerState.start[0], pointerState.start[1], x, y]
@@ -729,14 +769,27 @@ function onCanvasPointerUp(event) {
   } catch (error) {
     // ignore
   }
+  const [x, y] = eventToCanvas(event)
+  if (brushVisible()) brushHover = [x, y]
   if (pointerState.type === 'box') {
     const box = promptBox.value
     if (box && (Math.abs(box[2] - box[0]) < 2 || Math.abs(box[3] - box[1]) < 2)) {
       promptBox.value = null
     }
+    pointerState = null
     renderReadyOverlay()
+    return
   }
   pointerState = null
+  if (brushVisible()) renderMaskEditingOverlay()
+}
+
+function onCanvasPointerLeave() {
+  if (pointerState) return
+  if (!brushHover) return
+  brushHover = null
+  if (phase.value === 'editing') renderMaskEditingOverlay()
+  else if (phase.value === 'ready') renderReadyOverlay()
 }
 
 function exportMaskBlob() {
@@ -1148,6 +1201,7 @@ function resetMediaState() {
   highestReturned = 0
   nextSendIndex = 1
   firstPredictedBlob = null
+  brushHover = null
   frameTimes.value = []
   totalFrames.value = 0
   endStreamSent = false
@@ -1199,9 +1253,10 @@ async function prepareVideo(file) {
     originalHeight.value = h
     duration.value = dur
     computeCaptureSize()
-    targetWidth.value = captureWidth.value
-    targetHeight.value = captureHeight.value
-    frameTimes.value = buildInitialSchedule(dur, settings.fps)
+  targetWidth.value = captureWidth.value
+  targetHeight.value = captureHeight.value
+  brushHover = null
+  frameTimes.value = buildInitialSchedule(dur, settings.fps)
     totalFrames.value = frameTimes.value.length
     await nextTick()
     if (token !== sessionToken) return
@@ -1352,6 +1407,7 @@ async function resendFirstFrameForResolution() {
   }
   targetWidth.value = newW
   targetHeight.value = newH
+  brushHover = null
   setupCanvases()
   clearMaskCanvas()
   const firstBlob = await frameExtractor.capture(0, newW, newH)
@@ -1453,6 +1509,10 @@ function onWindowDrop(event) {
   const file = event.dataTransfer?.files?.[0]
   if (file) acceptFile(file)
 }
+
+watch([brushSize, brushErase], () => {
+  if (brushVisible()) renderOverlay()
+})
 
 onMounted(() => {
   window.addEventListener('dragover', onWindowDragOver)
