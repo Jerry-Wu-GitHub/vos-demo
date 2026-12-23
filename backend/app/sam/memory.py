@@ -1,185 +1,450 @@
 """Causal memory per object. Frame numbers are indices in the original video."""
-import math
 from collections import deque
+import copy
+import math
+from typing import Any, Optional
+
 import torch
 import torch.nn.functional as F
 
-from .bank import Bank, archive_insert, pack, reliable
+from .bank import (
+    MemoryBank,
+    insert_archive_item,
+    is_reliable_item,
+    pack_memory_history,
+)
+from .signals import Item, intersection_over_union
 
-MODES = ('native', 'sparse', 'coverage', 'events', 'layered', 'hierarchy', 'rebuild', 'bidir')
+POLICY_MODES = (
+    "native",
+    "sparse",
+    "coverage",
+    "events",
+    "layered",
+    "hierarchy",
+    "rebuild",
+    "bidir",
+)
+
+COVERAGE_ARCHIVE_SIZE = 12
 
 
-def sim(a, b):
-    return float(a.appearance @ b.appearance)
+def appearance_similarity(first_item: Item, second_item: Item) -> float:
+    """Return dot-product appearance similarity between two items."""
+    return float(first_item.appearance @ second_item.appearance)
 
 
-def risk(item, good, others):
-    if not reliable(item, good):
-        return 'low' if item.visible else 'missing'
-    if sim(item, good) < .45:
-        return 'change'
-    for b in others:
-        if b.visible and b is not item:
-            common = int((item.mask & b.mask).sum())
-            if common > .45 * min(int(item.mask.sum()), int(b.mask.sum())):
-                return 'conflict'
-    return ''
+def classify_risk(
+    item: Item,
+    good_item: Item,
+    other_items: list[Item],
+) -> str:
+    """Classify whether an item indicates missing, changed or conflicting memory."""
+    if not is_reliable_item(item, good_item):
+        return "low" if item.visible else "missing"
+    if appearance_similarity(item, good_item) < 0.45:
+        return "change"
+    for other_item in other_items:
+        if other_item.visible and other_item is not item:
+            common_pixels = int((item.mask & other_item.mask).sum())
+            minimum_pixels = min(
+                int(item.mask.sum()),
+                int(other_item.mask.sum()),
+            )
+            if common_pixels > 0.45 * minimum_pixels:
+                return "conflict"
+    return ""
 
 
-def coverage_insert(pool, a, capacity):
+def coverage_distance(first_item: Item, second_item: Item) -> float:
+    """Measure temporal, appearance and scale distance between two items."""
+    time_gap = min(
+        1.0,
+        abs(first_item.frame_index - second_item.frame_index) / 32,
+    )
+    scale_difference = min(
+        1.0,
+        abs(math.log(float(first_item.box[0] / second_item.box[0]))),
+    )
+    return (
+        0.55 * (1 - appearance_similarity(first_item, second_item))
+        + 0.30 * time_gap
+        + 0.15 * scale_difference
+    )
+
+
+def coverage_item_value(candidate: Item, pool: list[Item]) -> float:
+    """Score an archive candidate by quality and minimum coverage distance."""
+    minimum_distance = min(
+        (
+            coverage_distance(candidate, other_item)
+            for other_item in pool
+            if other_item is not candidate
+        ),
+        default=0.0,
+    )
+    return (
+        0.5 * candidate.quality_score
+        + 0.2 * candidate.stability
+        + 0.3 * minimum_distance
+    )
+
+
+def insert_coverage_item(
+    pool: list[Item],
+    item: Item,
+    capacity: int,
+) -> None:
     """Retain diverse time, appearance and scale under a fixed archive budget."""
-    if not a.visible or a.q < .55:
+    if not item.visible or item.quality_score < 0.55:
         return
-    pool.append(a)
-    if len(pool) > capacity:
-        def value(x):
-            def distance(y):
-                gap = min(1., abs(x.t-y.t)/32)
-                scale = min(1., abs(math.log(float(x.box[0]/y.box[0]))))
-                return .55*(1-sim(x,y)) + .30*gap + .15*scale
-            return .5*x.q + .2*x.stability + .3*min(distance(y) for y in pool if y is not x)
-        pool.pop(min(range(len(pool)), key=lambda i: value(pool[i])))
+    pool.append(item)
+    if len(pool) <= capacity:
+        return
+    worst_index = 0
+    worst_value = float("inf")
+    for pool_index, candidate in enumerate(pool):
+        candidate_value = coverage_item_value(candidate, pool)
+        if candidate_value < worst_value:
+            worst_value = candidate_value
+            worst_index = pool_index
+    pool.pop(worst_index)
 
 
-class Layers:
-    def __init__(self, anchor, mode):
-        if mode not in MODES[2:] or anchor.t:
-            raise ValueError('invalid layered policy or anchor')
+def score_selection_candidate(
+    candidate: Item,
+    chosen_items: list[Item],
+    query: torch.Tensor,
+    anchor_item: Item,
+) -> float:
+    """Score an item for coverage/event stress selection."""
+    redundancy = max(
+        (
+            appearance_similarity(candidate, chosen_item)
+            for chosen_item in chosen_items
+        ),
+        default=0.0,
+    )
+    return (
+        0.4 * float(candidate.appearance @ query)
+        + 0.2 * appearance_similarity(candidate, anchor_item)
+        + 0.25 * candidate.quality_score
+        + 0.15 * candidate.stability
+        - 0.2 * redundancy
+    )
+
+
+def appearance_archive_value(
+    candidate: Item,
+    archive: list[Item],
+) -> float:
+    """Score an archive member using appearance similarity to peers."""
+    return (
+        0.5 * candidate.quality_score
+        + 0.2 * candidate.stability
+        - 0.3 * max(
+            (
+                appearance_similarity(candidate, other_item)
+                for other_item in archive
+                if other_item is not candidate
+            ),
+            default=0.0,
+        )
+    )
+
+
+def appearance_coverage_distance(
+    first_item: Item,
+    second_item: Item,
+) -> float:
+    """Distance metric used by the hybrid appearance/coverage archive."""
+    time_gap = min(
+        1.0,
+        abs(first_item.frame_index - second_item.frame_index) / 32,
+    )
+    scale_difference = min(
+        1.0,
+        abs(math.log(float(first_item.box[0] / second_item.box[0]))),
+    )
+    return (
+        0.55 * (1 - appearance_similarity(first_item, second_item))
+        + 0.30 * time_gap
+        + 0.15 * scale_difference
+    )
+
+
+def hybrid_archive_value(candidate: Item, archive: list[Item]) -> float:
+    """Combine appearance and coverage archive scores for hybrid memory."""
+    appearance_score = appearance_archive_value(candidate, archive)
+    minimum_distance = min(
+        (
+            appearance_coverage_distance(candidate, other_item)
+            for other_item in archive
+            if other_item is not candidate
+        ),
+        default=0.0,
+    )
+    coverage_score = (
+        0.5 * candidate.quality_score
+        + 0.2 * candidate.stability
+        + 0.3 * minimum_distance
+    )
+    return 0.5 * (appearance_score + coverage_score)
+
+
+class LayeredMemoryPolicy:
+    """Coverage/event layered memory policy with risk and boundary protection."""
+
+    def __init__(self, anchor_item: Item, mode: str) -> None:
+        """Validate mode and initialize layered archive containers."""
+        if mode not in POLICY_MODES[2:] or anchor_item.frame_index != 0:
+            raise ValueError("invalid layered policy or anchor")
         self.mode = mode
-        self.anchor = self.good = self.last = anchor
-        self.recent, self.archive = [], []
-        self.events = deque(maxlen=4)
-        self.pending = {}
-        self._unsafe = set()
+        self.anchor_item = anchor_item
+        self.good_item = anchor_item
+        self.last_item = anchor_item
+        self.recent_items: list[Item] = []
+        self.archive_items: list[Item] = []
+        self.events: deque[Item] = deque(maxlen=4)
+        self.pending_items: dict[int, str] = {}
+        self.unsafe_frames: set[int] = set()
         self.in_event = False
-        self.clean = self.cooldown = 0
-        self.trace = {}
+        self.clean_frames = 0
+        self.cooldown_frames = 0
+        self.trace: dict[str, Any] = {}
 
-    def select(self, t, features, rescue=False):
-        if t != self.last.t+1:
-            raise ValueError('nonconsecutive read')
-        # On the recovery path, do not read unconfirmed recent predictions.
-        recent = [a for a in self.recent if not rescue or a.t <= self.good.t]
-        pool = sorted(self.archive + list(self.events), key=lambda a:a.t)
-        if self.mode in ('coverage','events','layered') or not pool:
-            return recent + pool[-3:]
-        # Reserve one pre/post-event slot during risk. Normal reads favor recency.
-        stressed = self.in_event or self.cooldown > 0 or rescue
+    def select_items(
+        self,
+        frame_index: int,
+        frame_features: torch.Tensor,
+        rescue: bool = False,
+    ) -> list[Item]:
+        """Select recent and historical items for the current frame read."""
+        if frame_index != self.last_item.frame_index + 1:
+            raise ValueError("nonconsecutive read")
+        recent_items = [
+            item
+            for item in self.recent_items
+            if not rescue or item.frame_index <= self.good_item.frame_index
+        ]
+        pool = sorted(
+            self.archive_items + list(self.events),
+            key=lambda item: item.frame_index,
+        )
+        if (
+            self.mode in ("coverage", "events", "layered")
+            or not pool
+        ):
+            return recent_items + pool[-3:]
+        stressed = self.in_event or self.cooldown_frames > 0 or rescue
         if not stressed:
-            return recent + pool[-3:]
-        flat = features.flatten(0,1)
-        affinity = flat @ F.normalize(self.good.appearance+self.anchor.appearance, dim=0)
-        query = F.normalize(flat[affinity.topk(min(len(flat),12)).indices].mean(0), dim=0)
-        chosen = []
+            return recent_items + pool[-3:]
+        return self.select_stressed_items(
+            recent_items,
+            pool,
+            frame_features,
+        )
+
+    def select_stressed_items(
+        self,
+        recent_items: list[Item],
+        pool: list[Item],
+        frame_features: torch.Tensor,
+    ) -> list[Item]:
+        """Reserve one pre/post-event slot and favor recency under stress."""
+        flat_features = frame_features.flatten(0, 1)
+        combined_appearance = F.normalize(
+            self.good_item.appearance + self.anchor_item.appearance,
+            dim=0,
+        )
+        affinity = flat_features @ combined_appearance
+        top_indices = affinity.topk(min(len(flat_features), 12)).indices
+        query = F.normalize(flat_features[top_indices].mean(0), dim=0)
+        chosen_items: list[Item] = []
         if self.events:
-            chosen.append(self.events[-1])
-            pool = [a for a in pool if a.t != chosen[0].t]
-        while pool and len(chosen) < 6-len(recent):
-            def score(a):
-                redundancy = max((sim(a,b) for b in chosen), default=0.)
-                return (.4*float(a.appearance@query) + .2*sim(a,self.anchor)
-                        + .25*a.q + .15*a.stability - .2*redundancy)
-            chosen.append(pool.pop(max(range(len(pool)), key=lambda i: score(pool[i]))))
-        return recent + chosen
+            chosen_items.append(self.events[-1])
+            latest_event_frame = chosen_items[0].frame_index
+            pool = [
+                item for item in pool if item.frame_index != latest_event_frame
+            ]
+        while pool and len(chosen_items) < 6 - len(recent_items):
+            best_index = 0
+            best_score = float("-inf")
+            for candidate_index, candidate in enumerate(pool):
+                candidate_score = score_selection_candidate(
+                    candidate,
+                    chosen_items,
+                    query,
+                    self.anchor_item,
+                )
+                if candidate_score > best_score:
+                    best_score = candidate_score
+                    best_index = candidate_index
+            chosen_items.append(pool.pop(best_index))
+        return recent_items + chosen_items
 
-    def read(self, t, features, rescue=False):
-        selected = self.select(t, features, rescue)
-        self.trace = dict(t=t, history=sorted(a.t for a in selected),
-                          event_slots=[a.t for a in self.events],
-                          stress=self.in_event or self.cooldown>0, rescue=rescue)
-        return pack(self.anchor, selected, t), [self.anchor]+sorted(selected,key=lambda a:a.t)
+    def read(
+        self,
+        frame_index: int,
+        frame_features: torch.Tensor,
+        rescue: bool = False,
+    ) -> tuple[dict[str, dict[int, Any]], list[Item]]:
+        """Return packed memory history and the selected item descriptors."""
+        selected_items = self.select_items(frame_index, frame_features, rescue)
+        self.trace = {
+            "t": frame_index,
+            "history": sorted(item.frame_index for item in selected_items),
+            "event_slots": [item.frame_index for item in self.events],
+            "stress": self.in_event or self.cooldown_frames > 0,
+            "rescue": rescue,
+        }
+        packed_history = pack_memory_history(
+            self.anchor_item,
+            selected_items,
+            frame_index,
+        )
+        ordered_items = [self.anchor_item] + sorted(
+            selected_items,
+            key=lambda item: item.frame_index,
+        )
+        return packed_history, ordered_items
 
-    def mark(self, item, tag):
-        if self.mode == 'coverage':
+    def mark_item(self, item: Item, tag: str) -> None:
+        """Record an event-boundary frame into archival history."""
+        if self.mode == "coverage":
             return
-        self.trace[tag] = item.t
-        if item.t == 0:
+        self.trace[tag] = item.frame_index
+        if item.frame_index == 0:
             return
-        if any(a.t == item.t for a in self.recent):
-            self.pending[item.t] = tag
+        if any(
+            recent_item.frame_index == item.frame_index
+            for recent_item in self.recent_items
+        ):
+            self.pending_items[item.frame_index] = tag
         else:
-            # A long low-confidence interval may have displaced the last clean view.
-            self.archive = [a for a in self.archive if a.t != item.t]
-            if all(a.t != item.t for a in self.events):
+            self.archive_items = [
+                archived_item
+                for archived_item in self.archive_items
+                if archived_item.frame_index != item.frame_index
+            ]
+            if all(
+                event_item.frame_index != item.frame_index
+                for event_item in self.events
+            ):
                 self.events.append(item)
 
-    def insert_history(self,old,limit):
-        if self.mode=='events':
-            archive_insert(self.archive,old,limit)
+    def insert_history(self, old_item: Item, limit: int) -> None:
+        """Insert an old recent item into the configured archive policy."""
+        if self.mode == "events":
+            insert_archive_item(self.archive_items, old_item, limit)
         else:
-            coverage_insert(self.archive,old,limit)
+            insert_coverage_item(self.archive_items, old_item, limit)
 
-    def write(self, item, others=()):
-        if item.t != self.last.t+1:
-            raise ValueError('nonconsecutive write')
-        reason = risk(item,self.good,others)
+    def write(
+        self,
+        item: Item,
+        other_items: list[Item] = (),
+    ) -> None:
+        """Update layered memory state after observing a new frame item."""
+        if item.frame_index != self.last_item.frame_index + 1:
+            raise ValueError("nonconsecutive write")
+        reason = classify_risk(item, self.good_item, list(other_items))
         self.trace.update(reason=reason, accepted=not reason)
-        self.cooldown = max(0,self.cooldown-1)
-        self.recent.append(item)
+        self.cooldown_frames = max(0, self.cooldown_frames - 1)
+        self.recent_items.append(item)
         if reason:
             if not self.in_event:
-                self.mark(self.good, 'before')
-            self.in_event, self.clean = True, 0
+                self.mark_item(self.good_item, "before")
+            self.in_event = True
+            self.clean_frames = 0
         else:
-            self.clean += 1
-            if self.in_event and self.clean >= 2:
-                self.in_event, self.cooldown = False, 3
-                self.mark(item,'after')
+            self.clean_frames += 1
+            if self.in_event and self.clean_frames >= 2:
+                self.in_event = False
+                self.cooldown_frames = 3
+                self.mark_item(item, "after")
             if not self.in_event:
-                self.good = item
-        if len(self.recent)>3:
-            old = self.recent.pop(0)
-            if self.pending.pop(old.t,None):
-                self.events.append(old)
-            elif self.mode=='coverage':
-                self.insert_history(old,12)
-            elif old.t not in self._unsafe:
-                self.insert_history(old,12-len(self.events))
-            self._unsafe.discard(old.t)
+                self.good_item = item
+        if len(self.recent_items) > 3:
+            self.pop_old_recent_item()
         if reason or self.in_event:
-            self._unsafe.add(item.t)
-        while len(self.archive)+len(self.events)>12:
-            self.archive.pop(0)
-        self.last = item
+            self.unsafe_frames.add(item.frame_index)
+        while len(self.archive_items) + len(self.events) > COVERAGE_ARCHIVE_SIZE:
+            self.archive_items.pop(0)
+        self.last_item = item
 
-    def fork(self):
-        # Compact SAM records are immutable here. Only copy mutable containers.
-        import copy
+    def pop_old_recent_item(self) -> None:
+        """Move the oldest recent item into events or archive history."""
+        old_item = self.recent_items.pop(0)
+        if self.pending_items.pop(old_item.frame_index, None):
+            self.events.append(old_item)
+        elif self.mode == "coverage":
+            self.insert_history(old_item, COVERAGE_ARCHIVE_SIZE)
+        elif old_item.frame_index not in self.unsafe_frames:
+            self.insert_history(
+                old_item,
+                COVERAGE_ARCHIVE_SIZE - len(self.events),
+            )
+        self.unsafe_frames.discard(old_item.frame_index)
+
+    def fork(self) -> "LayeredMemoryPolicy":
+        """Return a shallow copy with mutable containers duplicated."""
         branch = copy.copy(self)
-        for key in ('recent','archive','events','pending','trace','_unsafe'):
-            setattr(branch,key,getattr(self,key).copy())
+        for attribute_name in (
+            "recent_items",
+            "archive_items",
+            "events",
+            "pending_items",
+            "trace",
+            "unsafe_frames",
+        ):
+            setattr(branch, attribute_name, getattr(self, attribute_name).copy())
         return branch
 
 
-class LayerAppearanceBank(Layers):
+class LayerAppearanceMemoryPolicy(LayeredMemoryPolicy):
     """Hybrid + EMP (LayerAppearance): Appearance/Coverage average with EMP."""
 
-    def __init__(self, anchor):
-        super().__init__(anchor, 'layered')
+    def __init__(self, anchor_item: Item) -> None:
+        """Initialize the hybrid layered memory policy."""
+        super().__init__(anchor_item, "layered")
 
-    def insert_history(self, old, limit):
-        if not old.visible or old.q < .55:
+    def insert_history(self, old_item: Item, limit: int) -> None:
+        """Insert into archive using averaged appearance and coverage scores."""
+        if not old_item.visible or old_item.quality_score < 0.55:
             return
-        self.archive.append(old)
-        if len(self.archive) > limit:
-            def value(x):
-                def redundancy(y):
-                    return sim(x, y)
-                appearance = .5*x.q + .2*x.stability - .3*max(
-                    redundancy(y) for y in self.archive if y is not x)
-                def distance(y):
-                    gap = min(1., abs(x.t-y.t)/32)
-                    scale = min(1., abs(math.log(float(x.box[0]/y.box[0]))))
-                    return .55*(1-sim(x, y)) + .30*gap + .15*scale
-                coverage = .5*x.q + .2*x.stability + .3*min(
-                    distance(y) for y in self.archive if y is not x)
-                return .5*(appearance + coverage)
-            self.archive.pop(min(range(len(self.archive)), key=lambda i: value(self.archive[i])))
+        self.archive_items.append(old_item)
+        if len(self.archive_items) <= limit:
+            return
+        worst_index = 0
+        worst_value = float("inf")
+        for archive_index, candidate in enumerate(self.archive_items):
+            candidate_value = hybrid_archive_value(
+                candidate,
+                self.archive_items,
+            )
+            if candidate_value < worst_value:
+                worst_value = candidate_value
+                worst_index = archive_index
+        self.archive_items.pop(worst_index)
 
 
-def create(anchor, mode, rcms=False, rcms_k=4, rcms_threshold=0.6):
-    if mode in ('sparse', 'native'):
-        return Bank(anchor, mode, rcms=rcms, rcms_k=rcms_k, rcms_threshold=rcms_threshold)
-    if mode == 'layerapp':
-        return LayerAppearanceBank(anchor)
-    return Layers(anchor, mode)
+def create_memory_policy(
+    anchor_item: Item,
+    mode: str,
+    rcms_enabled: bool = False,
+    rcms_k: int = 4,
+    rcms_threshold: float = 0.6,
+) -> MemoryBank | LayeredMemoryPolicy:
+    """Create the memory policy object for the requested mode."""
+    if mode in ("sparse", "native"):
+        return MemoryBank(
+            anchor_item,
+            mode,
+            rcms_enabled=rcms_enabled,
+            rcms_k=rcms_k,
+            rcms_threshold=rcms_threshold,
+        )
+    if mode == "layerapp":
+        return LayerAppearanceMemoryPolicy(anchor_item)
+    return LayeredMemoryPolicy(anchor_item, mode)

@@ -1,103 +1,137 @@
 """Lazy model loading, serialized GPU access and idle memory release."""
 from contextlib import contextmanager
-from dataclasses import dataclass
 import gc
 from pathlib import Path
 import sys
 import threading
 import time
-from typing import Any, Dict
+from typing import Any, Iterator
 
+from pydantic import ConfigDict, Field
+from pydantic.dataclasses import dataclass
 import torch
 
-from .config import Settings, BACKEND_DIR
+from .config import BACKEND_DIR, Settings
+
+SAM2_MODEL_KEYS = (
+    "sam2_tiny",
+    "sam2_base",
+    "sam2_small",
+    "sam2_large",
+    "sam2_large_rcms",
+)
 
 
-@dataclass
+@dataclass(config=ConfigDict(arbitrary_types_allowed=True))
 class Sam3VideoBundle:
-    full: Any
-    tracker: Any
+    """Loaded SAM3 video model together with its tracker reference."""
+
+    full: Any = Field(description="完整的 SAM3 视频模型对象")
+    tracker: Any = Field(description="用于逐帧传播的跟踪器对象")
 
 
-@dataclass
+@dataclass(config=ConfigDict(arbitrary_types_allowed=True))
 class Sam3ImageBundle:
-    model: Any
-    processor: Any
+    """Loaded SAM3 image model together with its processor."""
+
+    model: Any = Field(description="SAM3 图像模型对象")
+    processor: Any = Field(description="SAM3 图像处理器对象")
 
 
 class ModelEntry:
-    def __init__(self, kind: str, value: Any):
-        self.kind = kind
-        self.value = value
-        self.last_used = time.time()
-        self.in_use = 0
+    """Track one loaded model instance and its usage statistics."""
+
+    def __init__(self, kind: str, value: Any) -> None:
+        """Store the model kind, value and initial liveness metadata."""
+        self.kind: str = kind
+        self.value: Any = value
+        self.last_used: float = time.time()
+        self.in_use: int = 0
 
 
 class ModelManager:
-    def __init__(self, settings: Settings):
+    """Manage lazy model loading, GPU serialization and idle unloading."""
+
+    def __init__(self, settings: Settings) -> None:
+        """Initialize model storage and start the idle monitor thread."""
         self.settings = settings
         self.lock = threading.RLock()
-        self.entries: Dict[str, ModelEntry] = {}
-        self.pins: Dict[str, int] = {}
+        self.entries: dict[str, ModelEntry] = {}
+        self.pins: dict[str, int] = {}
         self.idle_timeout = max(1, int(settings.idle_timeout_seconds))
-        self._stop = threading.Event()
-        self._prepare_paths()
-        self._idle_thread = threading.Thread(target=self._idle_loop, name="model-idle", daemon=True)
-        self._idle_thread.start()
+        self.stop_event = threading.Event()
+        self.prepare_python_paths()
+        self.idle_thread = threading.Thread(
+            target=self.idle_monitor_loop,
+            name="model-idle",
+            daemon=True,
+        )
+        self.idle_thread.start()
 
-    def _prepare_paths(self):
-        vendor = str(BACKEND_DIR / "vendor")
-        if vendor not in sys.path:
-            sys.path.insert(0, vendor)
+    def prepare_python_paths(self) -> None:
+        """Add vendored and configured model source directories to sys.path."""
+        vendor_directory = str(BACKEND_DIR / "vendor")
+        if vendor_directory not in sys.path:
+            sys.path.insert(0, vendor_directory)
         if self.settings.sam2_code_dir:
-            p = str(Path(self.settings.sam2_code_dir))
-            if p not in sys.path:
-                sys.path.insert(0, p)
-        sam3_code = str(Path(self.settings.sam3_code_dir))
-        if sam3_code not in sys.path:
-            sys.path.insert(0, sam3_code)
+            sam2_path = str(Path(self.settings.sam2_code_dir))
+            if sam2_path not in sys.path:
+                sys.path.insert(0, sam2_path)
+        sam3_code_path = str(Path(self.settings.sam3_code_dir))
+        if sam3_code_path not in sys.path:
+            sys.path.insert(0, sam3_code_path)
 
-    def _check_file(self, path_str: str, env_name: str):
-        if not path_str:
-            raise RuntimeError(f"model path not configured: set {env_name} in backend/.env")
-        path = Path(path_str)
-        if not path.exists():
-            raise RuntimeError(f"model file not found ({env_name}): {path}")
+    def validate_model_file(self, path_string: str, environment_name: str) -> None:
+        """Ensure a configured model file exists before attempting to load it."""
+        if not path_string:
+            raise RuntimeError(
+                f"model path not configured: set {environment_name} in backend/.env"
+            )
+        model_path = Path(path_string)
+        if not model_path.exists():
+            raise RuntimeError(f"model file not found ({environment_name}): {model_path}")
 
-    def _load_sam2(self, key: str):
-        from sam2.build_sam import build_sam2_video_predictor
-
-        overrides = []
-        if key == "sam2_tiny":
-            cfg = self.settings.sam2_tiny_config
-            ckpt = self.settings.sam2_tiny_ckpt
-            self._check_file(ckpt, "SAM2_TINY_CKPT")
-        elif key == "sam2_base":
-            cfg = self.settings.sam2_base_config
-            ckpt = self.settings.sam2_base_ckpt
-            self._check_file(ckpt, "SAM2_BASE_CKPT")
-        elif key == "sam2_small":
-            cfg = self.settings.sam2_small_config
-            ckpt = self.settings.sam2_small_ckpt
-            self._check_file(ckpt, "SAM2_SMALL_CKPT")
-        elif key == "sam2_large":
-            cfg = self.settings.sam2_large_config
-            ckpt = self.settings.sam2_large_ckpt
-            self._check_file(ckpt, "SAM2_LARGE_CKPT")
-        elif key == "sam2_large_rcms":
-            cfg = self.settings.sam2_rcms_config
-            ckpt = self.settings.sam2_rcms_ckpt
-            self._check_file(ckpt, "SAM2_RCMS_CKPT")
+    def resolve_sam2_paths(self, model_key: str) -> tuple[str, str, list[str]]:
+        """Return config path, checkpoint path and overrides for a SAM2 key."""
+        if model_key == "sam2_tiny":
+            config_path = self.settings.sam2_tiny_config
+            checkpoint_path = self.settings.sam2_tiny_ckpt
+            self.validate_model_file(checkpoint_path, "SAM2_TINY_CKPT")
+            return config_path, checkpoint_path, []
+        if model_key == "sam2_base":
+            config_path = self.settings.sam2_base_config
+            checkpoint_path = self.settings.sam2_base_ckpt
+            self.validate_model_file(checkpoint_path, "SAM2_BASE_CKPT")
+            return config_path, checkpoint_path, []
+        if model_key == "sam2_small":
+            config_path = self.settings.sam2_small_config
+            checkpoint_path = self.settings.sam2_small_ckpt
+            self.validate_model_file(checkpoint_path, "SAM2_SMALL_CKPT")
+            return config_path, checkpoint_path, []
+        if model_key == "sam2_large":
+            config_path = self.settings.sam2_large_config
+            checkpoint_path = self.settings.sam2_large_ckpt
+            self.validate_model_file(checkpoint_path, "SAM2_LARGE_CKPT")
+            return config_path, checkpoint_path, []
+        if model_key == "sam2_large_rcms":
+            config_path = self.settings.sam2_rcms_config
+            checkpoint_path = self.settings.sam2_rcms_ckpt
+            self.validate_model_file(checkpoint_path, "SAM2_RCMS_CKPT")
             overrides = [
                 "++model.sigmoid_scale_for_mem_enc=7.5",
                 "++model.sigmoid_bias_for_mem_enc=-4.0",
             ]
-        else:
-            raise ValueError(key)
+            return config_path, checkpoint_path, overrides
+        raise ValueError(model_key)
 
+    def load_sam2_model(self, model_key: str) -> Any:
+        """Build and prepare a SAM2 video predictor for the given model key."""
+        from sam2.build_sam import build_sam2_video_predictor
+
+        config_path, checkpoint_path, overrides = self.resolve_sam2_paths(model_key)
         model = build_sam2_video_predictor(
-            cfg,
-            ckpt,
+            config_path,
+            checkpoint_path,
             device="cuda",
             hydra_overrides_extra=overrides,
             apply_postprocessing=False,
@@ -107,33 +141,35 @@ class ModelManager:
             torch.cuda.synchronize()
         return model
 
-    def _load_sam3_video(self):
+    def load_sam3_video_model(self) -> Sam3VideoBundle:
+        """Build and prepare the SAM3 video model bundle."""
         from sam3.model_builder import build_sam3_video_model
 
-        ckpt = self.settings.sam3_ckpt
-        self._check_file(ckpt, "SAM3_CKPT")
-        full = build_sam3_video_model(
-            checkpoint_path=ckpt,
+        checkpoint_path = self.settings.sam3_ckpt
+        self.validate_model_file(checkpoint_path, "SAM3_CKPT")
+        full_model = build_sam3_video_model(
+            checkpoint_path=checkpoint_path,
             load_from_HF=False,
             apply_temporal_disambiguation=True,
             strict_state_dict_loading=True,
             device="cuda",
         )
-        tracker = full.tracker
-        tracker.backbone = full.detector.backbone
-        full.eval()
+        tracker = full_model.tracker
+        tracker.backbone = full_model.detector.backbone
+        full_model.eval()
         if torch.cuda.is_available():
             torch.cuda.synchronize()
-        return Sam3VideoBundle(full=full, tracker=tracker)
+        return Sam3VideoBundle(full=full_model, tracker=tracker)
 
-    def _load_sam3_image(self):
+    def load_sam3_image_model(self) -> Sam3ImageBundle:
+        """Build and prepare the SAM3 image model bundle used for first frames."""
         from sam3.model_builder import build_sam3_image_model
         from sam3.model.sam3_image_processor import Sam3Processor
 
-        ckpt = self.settings.sam3_ckpt
-        self._check_file(ckpt, "SAM3_CKPT")
+        checkpoint_path = self.settings.sam3_ckpt
+        self.validate_model_file(checkpoint_path, "SAM3_CKPT")
         model = build_sam3_image_model(
-            checkpoint_path=ckpt,
+            checkpoint_path=checkpoint_path,
             load_from_HF=False,
             enable_segmentation=True,
             enable_inst_interactivity=True,
@@ -145,39 +181,41 @@ class ModelManager:
             torch.cuda.synchronize()
         return Sam3ImageBundle(model=model, processor=processor)
 
-    def _load(self, key: str):
-        t0 = time.time()
-        if key in ("sam2_tiny", "sam2_base", "sam2_small", "sam2_large", "sam2_large_rcms"):
-            value = self._load_sam2(key)
+    def load_model(self, model_key: str) -> ModelEntry:
+        """Load a model by key, store it in the entry table and return the entry."""
+        if model_key in SAM2_MODEL_KEYS:
+            value = self.load_sam2_model(model_key)
             kind = "sam2"
-        elif key == "sam3":
-            value = self._load_sam3_video()
+        elif model_key == "sam3":
+            value = self.load_sam3_video_model()
             kind = "sam3_video"
-        elif key == "sam3_image":
-            value = self._load_sam3_image()
+        elif model_key == "sam3_image":
+            value = self.load_sam3_image_model()
             kind = "sam3_image"
         else:
-            raise ValueError(f"unknown model key: {key}")
+            raise ValueError(f"unknown model key: {model_key}")
         entry = ModelEntry(kind, value)
-        self.entries[key] = entry
+        self.entries[model_key] = entry
         return entry
 
-    def _ensure_loaded_locked(self, key: str) -> ModelEntry:
-        if key in self.entries:
-            entry = self.entries[key]
+    def ensure_loaded_locked(self, model_key: str) -> ModelEntry:
+        """Return an existing model entry or load it while holding the lock."""
+        if model_key in self.entries:
+            entry = self.entries[model_key]
             entry.last_used = time.time()
             return entry
-        entry = self._load(key)
-        return entry
+        return self.load_model(model_key)
 
-    def ensure(self, key: str) -> Any:
+    def ensure(self, model_key: str) -> Any:
+        """Ensure a model is loaded and return its model value."""
         with self.lock:
-            return self._ensure_loaded_locked(key).value
+            return self.ensure_loaded_locked(model_key).value
 
     @contextmanager
-    def operation(self, key: str):
+    def operation(self, model_key: str) -> Iterator[Any]:
+        """Mark a model as temporarily in use during an operation."""
         with self.lock:
-            entry = self._ensure_loaded_locked(key)
+            entry = self.ensure_loaded_locked(model_key)
             entry.in_use += 1
             entry.last_used = time.time()
             try:
@@ -186,62 +224,69 @@ class ModelManager:
                 entry.last_used = time.time()
                 entry.in_use -= 1
 
-    def pin(self, key: str) -> Any:
+    def pin(self, model_key: str) -> Any:
+        """Pin a loaded model so idle cleanup will not unload it."""
         with self.lock:
-            entry = self._ensure_loaded_locked(key)
-            self.pins[key] = self.pins.get(key, 0) + 1
+            entry = self.ensure_loaded_locked(model_key)
+            self.pins[model_key] = self.pins.get(model_key, 0) + 1
             entry.last_used = time.time()
             return entry.value
 
-    def unpin(self, key: str):
+    def unpin(self, model_key: str) -> None:
+        """Release one pin from a model and refresh its last-used time."""
         with self.lock:
-            self.pins[key] = max(0, self.pins.get(key, 0) - 1)
-            entry = self.entries.get(key)
+            self.pins[model_key] = max(0, self.pins.get(model_key, 0) - 1)
+            entry = self.entries.get(model_key)
             if entry is not None:
                 entry.last_used = time.time()
 
-    def touch(self, key: str):
-        entry = self.entries.get(key)
+    def touch(self, model_key: str) -> None:
+        """Refresh the last-used timestamp of a loaded model."""
+        entry = self.entries.get(model_key)
         if entry is not None:
             entry.last_used = time.time()
 
-    def _unload_locked(self, key: str):
-        entry = self.entries.pop(key, None)
+    def unload_locked(self, model_key: str) -> None:
+        """Drop a model entry and let the CUDA allocator reclaim its memory."""
+        entry = self.entries.pop(model_key, None)
         if entry is None:
             return
-        # Drop references held by entry and allow CUDA allocator to reclaim memory.
         entry.value = None
         gc.collect()
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
 
-    def _idle_loop(self):
-        while not self._stop.wait(2.0):
-            self.collect_idle()
+    def idle_monitor_loop(self) -> None:
+        """Periodically unload models that have been idle for too long."""
+        while not self.stop_event.wait(2.0):
+            self.collect_idle_models()
 
-    def collect_idle(self):
+    def collect_idle_models(self) -> None:
+        """Unload all unpinned, idle models whose timeout has elapsed."""
         now = time.time()
         with self.lock:
-            for key, entry in list(self.entries.items()):
-                if self.pins.get(key, 0) > 0 or entry.in_use > 0:
+            for model_key, entry in list(self.entries.items()):
+                if self.pins.get(model_key, 0) > 0 or entry.in_use > 0:
                     continue
                 if now - entry.last_used >= self.idle_timeout:
-                    self._unload_locked(key)
+                    self.unload_locked(model_key)
 
-    def status(self):
+    def status(self) -> dict[str, dict[str, Any]]:
+        """Return status dictionaries for all currently loaded models."""
         with self.lock:
             return {
-                key: {
+                model_key: {
                     "loaded": True,
                     "kind": entry.kind,
-                    "pinned": self.pins.get(key, 0),
+                    "pinned": self.pins.get(model_key, 0),
                     "idle_seconds": round(time.time() - entry.last_used, 1),
                 }
-                for key, entry in self.entries.items()
+                for model_key, entry in self.entries.items()
             }
 
-    def shutdown(self):
-        self._stop.set()
+    def shutdown(self) -> None:
+        """Stop the idle monitor and unload every loaded model."""
+        self.stop_event.set()
         with self.lock:
-            for key in list(self.entries):
-                self._unload_locked(key)
+            for model_key in list(self.entries):
+                self.unload_locked(model_key)

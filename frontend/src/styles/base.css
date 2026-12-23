@@ -1,0 +1,59 @@
+﻿:root {
+  --bg: #070b12;
+  --bg-panel: #0d131e;
+  --bg-card: #111a28;
+  --bg-input: #0b111b;
+  --border: #22314a;
+  --border-soft: #1a263a;
+  --text: #e6edf7;
+  --text-dim: #9aa9c0;
+  --text-faint: #6b7c95;
+  --accent: #4dd0e1;
+  --accent-strong: #22b8cf;
+  --accent-2: #ff5c7a;
+  --ok: #7cff9b;
+  --warn: #ffb74d;
+  --danger: #ff7b72;
+  --mono: 'JetBrains Mono', 'Cascadia Code', Consolas, Menlo, monospace;
+  --sans: 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans SC', sans-serif;
+}
+
+* {
+  box-sizing: border-box;
+  margin: 0;
+  padding: 0;
+}
+
+html,
+body,
+#app {
+  height: 100%;
+}
+
+body {
+  font-family: var(--sans);
+  background:
+    radial-gradient(1100px 520px at 8% -10%, rgba(77, 208, 225, 0.09), transparent),
+    radial-gradient(900px 480px at 102% 0%, rgba(255, 92, 122, 0.07), transparent),
+    var(--bg);
+  color: var(--text);
+  overflow: hidden;
+}
+
+button,
+input,
+select {
+  font-family: inherit;
+  font-size: inherit;
+  color: inherit;
+}
+
+button {
+  cursor: pointer;
+}
+
+button:disabled {
+  cursor: not-allowed;
+  opacity: 0.45;
+}
+

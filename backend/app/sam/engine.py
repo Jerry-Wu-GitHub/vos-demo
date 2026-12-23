@@ -1,23 +1,26 @@
-"""Streaming VOS engines for the four base models and five memory schemes."""
+"""Streaming VOS engines for the base models and memory optimization schemes."""
 from contextlib import nullcontext
 import gc
+from typing import Any
 
 import numpy as np
 import torch
 
-from .memory import LayerAppearanceBank, Layers
-from .signals import describe
-from .bank import Bank
+from .bank import MemoryBank
+from .memory import LayerAppearanceMemoryPolicy, LayeredMemoryPolicy
+from .signals import Item, describe
 from .stream import (
+    FrameStore,
+    build_indexed_mask,
     decode_frame,
-    features,
-    indexed_result,
+    extract_frame_features,
     init_stream_state_sam2,
     init_stream_state_sam3,
 )
 
 
-def _amp():
+def build_autocast_context() -> Any:
+    """Return a bfloat16 CUDA autocast context when CUDA is available."""
     if torch.cuda.is_available():
         return torch.autocast("cuda", dtype=torch.bfloat16)
     return nullcontext()
@@ -39,16 +42,30 @@ SAM3_CUSTOM_FLAGS = {
 }
 
 
-def apply_flags(tracker, flags):
+def apply_tracker_flags(
+    tracker: Any,
+    flags: dict[str, Any],
+) -> None:
+    """Apply tracker configuration flags as attributes."""
     for key, value in flags.items():
         setattr(tracker, key, value)
 
 
 class MemoryPolicyEngine:
-    """SAM2.1 (Small/Large/RCMS) and SAM3 tracker with our memory policies."""
+    """SAM2.1 and SAM3 tracker engine using the project memory policies."""
 
-    def __init__(self, family, model, store, first_mask, scheme, base_model,
-                 rcms_k=4, rcms_threshold=0.6):
+    def __init__(
+        self,
+        family: str,
+        model: Any,
+        store: FrameStore,
+        first_mask: np.ndarray,
+        scheme: str,
+        base_model: str,
+        rcms_k: int = 4,
+        rcms_threshold: float = 0.6,
+    ) -> None:
+        """Store engine dependencies and inference configuration."""
         self.family = family
         self.model = model
         self.store = store
@@ -57,120 +74,190 @@ class MemoryPolicyEngine:
         self.rcms_k = rcms_k
         self.rcms_threshold = rcms_threshold
         self.first_mask = np.asarray(first_mask)
-        self.state = None
-        self.ids = []
-        self.banks = {}
+        self.state: dict[str, Any] | None = None
+        self.object_ids: list[int] = []
+        self.policies: dict[int, MemoryBank | LayeredMemoryPolicy] = {}
 
-    def _make_bank(self, anchor):
+    def create_policy(
+        self,
+        anchor_item: Item,
+    ) -> MemoryBank | LayeredMemoryPolicy:
+        """Create the memory policy matching the selected optimization scheme."""
         if self.scheme == "base":
-            return Bank(
-                anchor,
+            return MemoryBank(
+                anchor_item,
                 "native",
-                rcms=(self.base_model == "sam2_large_rcms"),
+                rcms_enabled=(self.base_model == "sam2_large_rcms"),
                 rcms_k=self.rcms_k,
                 rcms_threshold=self.rcms_threshold,
             )
         if self.scheme == "appearance":
-            return Bank(anchor, "sparse")
+            return MemoryBank(anchor_item, "sparse")
         if self.scheme == "coverage":
-            return Layers(anchor, "coverage")
+            return LayeredMemoryPolicy(anchor_item, "coverage")
         if self.scheme == "coverage_emp":
-            return Layers(anchor, "layered")
+            return LayeredMemoryPolicy(anchor_item, "layered")
         if self.scheme == "hybrid_emp":
-            return LayerAppearanceBank(anchor)
+            return LayerAppearanceMemoryPolicy(anchor_item)
         raise ValueError(f"unknown scheme: {self.scheme}")
 
     @torch.inference_mode()
-    def initialize(self):
-        with _amp():
+    def initialize(self) -> None:
+        """Initialize model stream state and per-object memory policies."""
+        with build_autocast_context():
             if self.family == "sam2":
                 state = init_stream_state_sam2(self.model, self.store)
             else:
-                apply_flags(self.model, SAM3_CUSTOM_FLAGS)
+                apply_tracker_flags(self.model, SAM3_CUSTOM_FLAGS)
                 state = init_stream_state_sam3(self.model, self.store)
 
-            first = self.first_mask.astype(np.uint8)
-            ids = [int(i) for i in np.unique(first) if 0 < i < 255]
-            if not ids:
+            first_mask = self.first_mask.astype(np.uint8)
+            object_ids = [
+                int(object_id)
+                for object_id in np.unique(first_mask)
+                if 0 < object_id < 255
+            ]
+            if not object_ids:
                 raise ValueError("first frame mask is empty")
-            for i in ids:
+            for object_id in object_ids:
                 if self.family == "sam3":
-                    self.model.add_new_mask(state, 0, i, torch.from_numpy(first == i))
+                    self.model.add_new_mask(
+                        state,
+                        0,
+                        object_id,
+                        torch.from_numpy(first_mask == object_id),
+                    )
                 else:
-                    self.model.add_new_mask(state, 0, i, first == i)
+                    self.model.add_new_mask(
+                        state,
+                        0,
+                        object_id,
+                        first_mask == object_id,
+                    )
             self.model.propagate_in_video_preflight(state)
-            feat = features(self.model, state, 0)
-            banks = {}
-            for j, i in enumerate(ids):
-                out = state["output_dict_per_obj"][j]["cond_frame_outputs"][0]
-                anchor = describe(0, out, torch.ones(3), feat)
-                banks[i] = self._make_bank(anchor)
+            frame_features = extract_frame_features(self.model, state, 0)
+            policies: dict[int, MemoryBank | LayeredMemoryPolicy] = {}
+            for object_position, object_id in enumerate(object_ids):
+                output = state["output_dict_per_obj"][object_position][
+                    "cond_frame_outputs"
+                ][0]
+                anchor_item = describe(
+                    0,
+                    output,
+                    torch.ones(3),
+                    frame_features,
+                )
+                policies[object_id] = self.create_policy(anchor_item)
             self.state = state
-            self.ids = ids
-            self.banks = banks
+            self.object_ids = object_ids
+            self.policies = policies
 
     @torch.inference_mode()
-    def step(self, t):
+    def step(self, frame_index: int) -> np.ndarray:
+        """Run one frame inference step and return the indexed label mask."""
         if self.state is None:
             raise RuntimeError("engine not initialized")
-        with _amp():
+        with build_autocast_context():
             if self.family == "sam3":
-                apply_flags(self.model, SAM3_CUSTOM_FLAGS)
-            feat = features(self.model, self.state, t)
-            items = {}
-            logits = {}
-            for i, bank in self.banks.items():
-                if isinstance(bank, Layers):
-                    history, _ = bank.read(t, feat, rescue=False)
+                apply_tracker_flags(self.model, SAM3_CUSTOM_FLAGS)
+            frame_features = extract_frame_features(
+                self.model,
+                self.state,
+                frame_index,
+            )
+            items: dict[int, Item] = {}
+            logits: dict[int, torch.Tensor] = {}
+            for object_id, policy in self.policies.items():
+                if isinstance(policy, LayeredMemoryPolicy):
+                    history, _ = policy.read(
+                        frame_index,
+                        frame_features,
+                        rescue=False,
+                    )
                 else:
-                    history = bank.read(t, feat)
-                out, z, q = decode_frame(self.model, self.state, t, history)
-                items[i] = describe(t, out, q, feat)
-                logits[i] = z
-            for i, bank in self.banks.items():
-                item = items[i]
-                others = [items[j] for j in self.banks if j != i]
-                if isinstance(bank, Layers):
-                    bank.write(item, others)
+                    history = policy.read(frame_index, frame_features)
+                output, frame_logits, quality = decode_frame(
+                    self.model,
+                    self.state,
+                    frame_index,
+                    history,
+                )
+                items[object_id] = describe(
+                    frame_index,
+                    output,
+                    quality,
+                    frame_features,
+                )
+                logits[object_id] = frame_logits
+            for object_id, policy in self.policies.items():
+                item = items[object_id]
+                other_items = [
+                    items[other_id]
+                    for other_id in self.policies
+                    if other_id != object_id
+                ]
+                if isinstance(policy, LayeredMemoryPolicy):
+                    policy.write(item, other_items)
                 else:
-                    bank.write(item)
-                bank.trace.update(q=item.q, visible=bool(item.visible))
-            full = self.model._get_orig_video_res_output(
-                self.state, torch.cat(list(logits.values()), 0)
+                    policy.write(item)
+                policy.trace.update(
+                    q=item.quality_score,
+                    visible=bool(item.visible),
+                )
+            full_mask = self.model._get_orig_video_res_output(
+                self.state,
+                torch.cat(list(logits.values()), 0),
             )[1]
-            labels = indexed_result(full, self.ids)
-            del full, logits, items
+            labels = build_indexed_mask(full_mask, self.object_ids)
+            del full_mask, logits, items
             return labels
 
-    def close(self):
+    def close(self) -> None:
+        """Release engine state and run garbage collection."""
         self.state = None
-        self.banks = {}
+        self.policies = {}
         gc.collect()
 
 
 class Sam3NativeEngine:
-    """Official SAM3 tracker propagation (built-in memory selection)."""
+    """Official SAM3 tracker propagation with built-in memory selection."""
 
-    def __init__(self, tracker, store, first_mask):
+    def __init__(
+        self,
+        tracker: Any,
+        store: FrameStore,
+        first_mask: np.ndarray,
+    ) -> None:
+        """Store tracker, frame store and first-frame mask."""
         self.tracker = tracker
         self.store = store
         self.first_mask = np.asarray(first_mask)
-        self.state = None
-        self.gen = None
+        self.state: dict[str, Any] | None = None
+        self.generator: Any = None
 
     @torch.inference_mode()
-    def initialize(self):
-        with _amp():
-            apply_flags(self.tracker, SAM3_NATIVE_FLAGS)
+    def initialize(self) -> None:
+        """Initialize tracker state and prime the propagation generator."""
+        with build_autocast_context():
+            apply_tracker_flags(self.tracker, SAM3_NATIVE_FLAGS)
             state = init_stream_state_sam3(self.tracker, self.store)
-            first = self.first_mask.astype(np.uint8)
-            ids = [int(i) for i in np.unique(first) if 0 < i < 255]
-            if not ids:
+            first_mask = self.first_mask.astype(np.uint8)
+            object_ids = [
+                int(object_id)
+                for object_id in np.unique(first_mask)
+                if 0 < object_id < 255
+            ]
+            if not object_ids:
                 raise ValueError("first frame mask is empty")
-            for i in ids:
-                self.tracker.add_new_mask(state, 0, i, torch.from_numpy(first == i))
+            for object_id in object_ids:
+                self.tracker.add_new_mask(
+                    state,
+                    0,
+                    object_id,
+                    torch.from_numpy(first_mask == object_id),
+                )
             self.state = state
-            self.gen = self.tracker.propagate_in_video(
+            self.generator = self.tracker.propagate_in_video(
                 state,
                 start_frame_idx=0,
                 max_frame_num_to_track=None,
@@ -178,24 +265,37 @@ class Sam3NativeEngine:
                 propagate_preflight=True,
                 tqdm_disable=True,
             )
-            first_out = next(self.gen)
-            if int(first_out[0]) != 0:
+            first_output = next(self.generator)
+            if int(first_output[0]) != 0:
                 raise RuntimeError("unexpected first propagated frame")
 
     @torch.inference_mode()
-    def step(self, t):
-        if self.gen is None:
+    def step(self, frame_index: int) -> np.ndarray:
+        """Propagate one frame and return its indexed label mask."""
+        if self.generator is None:
             raise RuntimeError("engine not initialized")
-        with _amp():
-            apply_flags(self.tracker, SAM3_NATIVE_FLAGS)
-            frame_idx, obj_ids, low_res, video_res, obj_scores = next(self.gen)
-            if int(frame_idx) != int(t):
-                raise RuntimeError(f"unexpected frame {frame_idx}, wanted {t}")
-            labels = indexed_result(video_res.float(), [int(x) for x in obj_ids])
-            del low_res, video_res, obj_scores
+        with build_autocast_context():
+            apply_tracker_flags(self.tracker, SAM3_NATIVE_FLAGS)
+            (
+                output_frame_index,
+                object_ids,
+                low_resolution_masks,
+                video_resolution_masks,
+                object_scores,
+            ) = next(self.generator)
+            if int(output_frame_index) != int(frame_index):
+                raise RuntimeError(
+                    f"unexpected frame {output_frame_index}, wanted {frame_index}"
+                )
+            labels = build_indexed_mask(
+                video_resolution_masks.float(),
+                [int(object_id) for object_id in object_ids],
+            )
+            del low_resolution_masks, video_resolution_masks, object_scores
             return labels
 
-    def close(self):
-        self.gen = None
+    def close(self) -> None:
+        """Release engine generator and state references."""
+        self.generator = None
         self.state = None
         gc.collect()

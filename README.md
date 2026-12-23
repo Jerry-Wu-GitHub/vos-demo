@@ -30,12 +30,18 @@ backend/
   .env.example            环境变量示例
   run.sh
   app/
+    __init__.py           FastAPI 应用与 REST 路由
     config.py             配置
     constants.py          模型与方案标签
+    schemas.py            REST 响应 Schema
     model_manager.py      模型懒加载、GPU 串行访问与空闲释放
     first_frame.py        SAM3 首帧分割（点/框/掩码/自然语言）
-    ws.py                 WebSocket 会话与逐帧推理
     protocol.py           二进制消息封包
+    websocket/
+      outbox.py           线程安全的消息发送队列
+      session.py          WebSocket 会话状态与消息分发
+      workers.py          首帧分割与逐帧推理工作线程
+      server.py           WebSocket 入口
     sam/
       engine.py           流式推理引擎与各优化方案
       bank.py             Bank 记忆策略（含 Lite / RCMS）
@@ -46,6 +52,10 @@ backend/
     sam3/                 SAM3 模型源码（不含权重）
 frontend/
   src/                    Vue 3 前端源码
+    components/           设置与导出弹窗组件
+    composables/          页面状态、画布、播放、通信与导出逻辑
+    lib/                  协议、抽帧、导出与 WebM 修复工具
+    styles/               拆分后的样式表
   dist/                   构建产物
   package.json
   vite.config.js

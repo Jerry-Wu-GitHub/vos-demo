@@ -1,0 +1,23 @@
+﻿@media (max-width: 1020px) {
+  body {
+    overflow: auto;
+  }
+
+  .app {
+    height: auto;
+    min-height: 100%;
+  }
+
+  .workspace {
+    grid-template-columns: 1fr;
+    overflow: visible;
+  }
+
+  .side-panel {
+    overflow: visible;
+  }
+
+  .stage-frame {
+    max-height: 62vh;
+  }
+}

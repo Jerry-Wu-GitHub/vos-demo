@@ -1,217 +1,524 @@
 """Finite per-ID memory policies. Never relabel an old frame as the previous frame."""
 import math
+from typing import Any, Optional
+
 import torch
-import torch.nn.functional as F
 from torch.distributions import Categorical
+import torch.nn.functional as F
 
-from .signals import iou, slot_state
+from .signals import Item, build_slot_state, intersection_over_union
 
-MODES = ("native", "fifo6", "log_trigger", "log_probe", "visibility", "box", "controller", "geometry", "query",
-         "trigger", "qsg", "sparse", "commit", "probe", "flow")
+MEMORY_MODES = (
+    "native",
+    "fifo6",
+    "log_trigger",
+    "log_probe",
+    "visibility",
+    "box",
+    "controller",
+    "geometry",
+    "query",
+    "trigger",
+    "qsg",
+    "sparse",
+    "commit",
+    "probe",
+    "flow",
+)
+
+ARCHIVE_MODES = (
+    "query",
+    "geometry",
+    "trigger",
+    "log_trigger",
+    "qsg",
+    "sparse",
+)
 
 
-def reliable(item, reference):
-    """Observable proxy, not an amodal visibility ratio."""
-    size = float(item.box[0]) / max(float(reference.box[0]), 1e-8)
-    return (item.visible and item.q >= .6 and item.stability >= .55
-            and .25 <= size <= 4. and item.presence >= .5)
+def is_reliable_item(item: Item, reference: Item) -> bool:
+    """Observable reliability proxy, not an amodal visibility ratio."""
+    size_ratio = float(item.box[0]) / max(float(reference.box[0]), 1e-8)
+    return (
+        item.visible
+        and item.quality_score >= 0.6
+        and item.stability >= 0.55
+        and 0.25 <= size_ratio <= 4.0
+        and item.presence >= 0.5
+    )
 
 
-def context(item, anchor, other, gap, cue):
-    scale = float((item.box[0]+1e-6)/(anchor.box[0]+1e-6))
-    return torch.tensor([item.q, math.tanh(item.presence/5), item.stability,
-                         math.tanh(math.log(scale)), float(item.pointer @ anchor.pointer),
-                         float(item.appearance @ anchor.appearance), iou(item.mask, other.mask),
-                         float(item.memory @ other.memory), min(1., gap/12), cue])
+def build_policy_context(
+    item: Item,
+    anchor_item: Item,
+    other_item: Item,
+    gap_frames: int,
+    cue: float,
+) -> torch.Tensor:
+    """Build the low-dimensional context vector used by probe/trigger heads."""
+    scale = float((item.box[0] + 1e-6) / (anchor_item.box[0] + 1e-6))
+    return torch.tensor(
+        [
+            item.quality_score,
+            math.tanh(item.presence / 5),
+            item.stability,
+            math.tanh(math.log(scale)),
+            float(item.pointer @ anchor_item.pointer),
+            float(item.appearance @ anchor_item.appearance),
+            intersection_over_union(item.mask, other_item.mask),
+            float(item.memory @ other_item.memory),
+            min(1.0, gap_frames / 12),
+            cue,
+        ]
+    )
 
 
-def correspondence(item, current):
-    """Sparse mutual 2D matches voting for a common displacement on the feature grid."""
+def compute_correspondence(
+    item: Item,
+    current_features: torch.Tensor,
+) -> float:
+    """Vote for a common displacement using sparse mutual feature matches."""
     if len(item.samples) < 3:
-        return 0.
-    sim = item.samples @ current.flatten(0, 1).T
-    values, idx = sim.max(1)
-    mutual = sim.argmax(0)[idx] == torch.arange(len(idx))
-    good = mutual & (values > .45)
-    if good.sum() < 3:
-        return 0.
-    w = current.shape[1]
-    offsets = torch.stack([idx//w, idx%w], dim=1) - item.xy
-    translation = offsets[good].median(0).values
-    support = good & ((offsets-translation).norm(dim=1) < 2.5)
-    return float(values[support].sum()) / len(idx) if support.sum() >= 3 else 0.
+        return 0.0
+    similarity = item.samples @ current_features.flatten(0, 1).T
+    values, indices = similarity.max(1)
+    mutual = similarity.argmax(0)[indices] == torch.arange(len(indices))
+    good_matches = mutual & (values > 0.45)
+    if good_matches.sum() < 3:
+        return 0.0
+    width = current_features.shape[1]
+    offsets = (
+        torch.stack([indices // width, indices % width], dim=1) - item.coordinates
+    )
+    translation = offsets[good_matches].median(0).values
+    support = good_matches & ((offsets - translation).norm(dim=1) < 2.5)
+    if support.sum() < 3:
+        return 0.0
+    return float(values[support].sum()) / len(indices)
 
 
-def query_read(items, query, limit, votes=None):
-    """Diversity-penalized readout. Keep whole encoded maps at their real indices."""
-    result = []
-    pending = list(items)
-    while pending and len(result) < limit:
-        def score(x):
-            redundant = max((float(x.appearance @ y.appearance) for y in result), default=0.)
-            base = .65*float(x.appearance @ query) + .35*x.q - .3*redundant
-            return base if votes is None else base + .30*votes[x.t]
-        result.append(pending.pop(max(range(len(pending)), key=lambda i: score(pending[i]))))
+def score_query_candidate(
+    candidate: Item,
+    query: torch.Tensor,
+    selected_items: list[Item],
+    votes: Optional[dict[int, float]],
+) -> float:
+    """Score an archive candidate for diversity-penalized query readout."""
+    redundancy = max(
+        (float(candidate.appearance @ other.appearance) for other in selected_items),
+        default=0.0,
+    )
+    base_score = (
+        0.65 * float(candidate.appearance @ query)
+        + 0.35 * candidate.quality_score
+        - 0.3 * redundancy
+    )
+    if votes is None:
+        return base_score
+    return base_score + 0.30 * votes[candidate.frame_index]
+
+
+def select_diverse_items(
+    items: list[Item],
+    query: torch.Tensor,
+    limit: int,
+    votes: Optional[dict[int, float]] = None,
+) -> list[Item]:
+    """Select items by diversity-penalized readout, keeping real frame indices."""
+    result: list[Item] = []
+    pending_items = list(items)
+    while pending_items and len(result) < limit:
+        best_index = 0
+        best_score = float("-inf")
+        for candidate_index, candidate in enumerate(pending_items):
+            candidate_score = score_query_candidate(candidate, query, result, votes)
+            if candidate_score > best_score:
+                best_score = candidate_score
+                best_index = candidate_index
+        result.append(pending_items.pop(best_index))
     return result
 
 
-def archive_insert(archive, item, limit):
-    """Prefer reliable, spatially and visually distinct views."""
-    if not item.visible or item.q < .55:
+def archive_item_value(candidate: Item, archive: list[Item]) -> float:
+    """Score an archive member so reliable, diverse views are preferred."""
+    similarity = max(
+        (
+            0.65 * float(candidate.appearance @ other.appearance)
+            + 0.35 * intersection_over_union(candidate.mask, other.mask)
+            for other in archive
+            if other is not candidate
+        ),
+        default=0.0,
+    )
+    return (
+        0.5 * candidate.quality_score
+        + 0.2 * candidate.stability
+        - 0.3 * similarity
+    )
+
+
+def insert_archive_item(archive: list[Item], item: Item, limit: int) -> None:
+    """Insert an item into the archive and evict the least valuable member."""
+    if not item.visible or item.quality_score < 0.55:
         return
     archive.append(item)
-    if len(archive) > limit:
-        def value(a):
-            similarity = max(.65*float(a.appearance @ b.appearance)+.35*iou(a.mask,b.mask)
-                             for b in archive if b is not a)
-            return .5*a.q + .2*a.stability - .3*similarity
-        archive.pop(min(range(len(archive)), key=lambda i: value(archive[i])))
+    if len(archive) <= limit:
+        return
+    worst_index = 0
+    worst_value = float("inf")
+    for archive_index, candidate in enumerate(archive):
+        candidate_value = archive_item_value(candidate, archive)
+        if candidate_value < worst_value:
+            worst_value = candidate_value
+            worst_index = archive_index
+    archive.pop(worst_index)
 
 
-def pack(anchor, chosen, t, promoted=()):
-    """SAM reads six recent spatial slots. Older selected maps use conditioning slots."""
-    cond, recent = {0: anchor.out}, {}
-    for x in sorted(chosen, key=lambda x: x.t):
-        if not 0 < x.t < t or x.t in recent or x.t in cond:
+def pack_memory_history(
+    anchor_item: Item,
+    chosen_items: list[Item],
+    frame_index: int,
+    promoted_items: tuple[Item, ...] | list[Item] = (),
+) -> dict[str, dict[int, dict[str, Any]]]:
+    """Pack selected maps into SAM conditioning and recent memory slots."""
+    conditioning_outputs: dict[int, Any] = {0: anchor_item.output}
+    recent_outputs: dict[int, Any] = {}
+    for item in sorted(chosen_items, key=lambda chosen: chosen.frame_index):
+        if (
+            not 0 < item.frame_index < frame_index
+            or item.frame_index in recent_outputs
+            or item.frame_index in conditioning_outputs
+        ):
             raise ValueError("duplicate or noncausal read")
-        (recent if t-x.t <= 6 else cond)[x.t] = x.out
-    added = 0
-    for x in promoted:
-        if not 0 < x.t < t or x.t in cond:
-            continue
-        if x.t in recent:
-            recent.pop(x.t)
+        if frame_index - item.frame_index <= 6:
+            recent_outputs[item.frame_index] = item.output
         else:
-            added += 1
-        cond[x.t] = x.out
-    if len(cond)+len(recent) > 7+added:
+            conditioning_outputs[item.frame_index] = item.output
+    added_count = 0
+    for item in promoted_items:
+        if not 0 < item.frame_index < frame_index:
+            continue
+        if item.frame_index in conditioning_outputs:
+            continue
+        if item.frame_index in recent_outputs:
+            recent_outputs.pop(item.frame_index)
+        else:
+            added_count += 1
+        conditioning_outputs[item.frame_index] = item.output
+    if len(conditioning_outputs) + len(recent_outputs) > 7 + added_count:
         raise ValueError("spatial budget exceeded")
-    return {"cond_frame_outputs": cond, "non_cond_frame_outputs": recent}
+    return {
+        "cond_frame_outputs": conditioning_outputs,
+        "non_cond_frame_outputs": recent_outputs,
+    }
 
 
-class Bank:
-    def __init__(self, anchor, mode, head=None, *, sample=False, capacity=12,
-                 rcms=False, rcms_k=4, rcms_threshold=0.6):
-        if mode not in MODES or capacity < 1 or anchor.t != 0:
+class MemoryBank:
+    """Per-object memory bank implementing the sparse and baseline policies."""
+
+    def __init__(
+        self,
+        anchor_item: Item,
+        mode: str,
+        head: Optional[Any] = None,
+        *,
+        sampling: bool = False,
+        capacity: int = 12,
+        rcms_enabled: bool = False,
+        rcms_k: int = 4,
+        rcms_threshold: float = 0.6,
+    ) -> None:
+        """Validate policy parameters and initialize memory slot containers."""
+        if mode not in MEMORY_MODES or capacity < 1 or anchor_item.frame_index != 0:
             raise ValueError("invalid bank")
-        self.anchor = self.last = self.good = anchor
-        self.mode, self.head, self.sample = mode, head, sample
-        self.recent, self.archive = [], []
+        self.anchor_item = anchor_item
+        self.last_item = anchor_item
+        self.good_item = anchor_item
+        self.mode = mode
+        self.head = head
+        self.sampling = sampling
+        self.recent_items: list[Item] = []
+        self.archive_items: list[Item] = []
         self.capacity = capacity
-        self.gap = 0
-        self.trace = {}
-        self.rcms = rcms
+        self.gap_frames = 0
+        self.trace: dict[str, Any] = {}
+        self.rcms_enabled = rcms_enabled
         self.rcms_k = rcms_k
         self.rcms_threshold = rcms_threshold
         self.rcms_triggered = False
-        self.promoted = []
+        self.promoted_items: list[Item] = []
 
-    def read(self, t, features):
-        if t != self.last.t + 1:
+    def read(
+        self,
+        frame_index: int,
+        frame_features: torch.Tensor,
+    ) -> dict[str, dict[int, Any]]:
+        """Build the memory read record for the requested frame."""
+        if frame_index != self.last_item.frame_index + 1:
             raise ValueError("expected consecutive original frames")
-        self.trace = {"t": t}
+        self.trace = {"t": frame_index}
         if self.mode in ("native", "box", "flow"):
-            # Include the additional pointer-only history, as in native Small.
-            cond = {0: self.anchor.out}
-            recent = {x.t: x.out for x in self.recent}
-            if self.rcms and self.promoted:
-                for x in self.promoted:
-                    if 0 < x.t < t:
-                        cond[x.t] = x.out
-                        recent.pop(x.t, None)
-                self.trace["rcms_cond"] = sorted(x.t for x in self.promoted if 0 < x.t < t)
-            self.trace["history"] = sorted(set(cond) | set(recent))
-            return {"cond_frame_outputs": cond, "non_cond_frame_outputs": recent}
-        chosen = self.recent[-6:]
-        if self.mode in ("geometry", "query", "trigger", "log_trigger", "qsg", "sparse") and self.archive:
-            if self.mode == "sparse":
-                chosen = self.recent[-3:] + self.archive[-3:]
-            elif self.mode == "geometry":
-                ranked = sorted(((correspondence(a, features), a) for a in self.archive),
-                                key=lambda pair: pair[0], reverse=True)
-                matched = [a for s,a in ranked[:2] if s >= .22]
-                chosen = self.recent[-(6-len(matched)):] + matched
-            else:
-                # Locate likely foreground by matching the last reliable appearance.
-                flat = features.flatten(0, 1)
-                similarity = flat @ self.good.appearance
-                top = similarity.topk(min(12, len(similarity)))
-                query = F.normalize(flat[top.indices].mean(0), dim=0)
-                fetch = True
-                if self.mode in ("trigger", "log_trigger"):
-                    x = context(self.last, self.anchor, self.good, self.gap, float(top.values.mean()))
-                    probability = None if self.mode == "log_trigger" else self.head(x).sigmoid().item()
-                    self.trace.update(features=x.tolist(), probability=probability)
-                    fetch = probability is not None and probability >= .5
-                if fetch:
-                    if self.mode == "qsg":
-                        votes = {x.t: correspondence(x, features) for x in self.archive}
-                        votes = {k: v if v >= .22 else 0. for k,v in votes.items()}
-                        chosen = self.recent[-3:] + query_read(self.archive, query, 3, votes)
-                    else:
-                        chosen = self.recent[-2:] + query_read(self.archive+self.recent[:-2], query, 4)
-        self.trace["history"] = sorted(x.t for x in chosen)
-        if self.rcms and self.promoted:
-            self.trace["rcms_cond"] = sorted(x.t for x in self.promoted if 0 < x.t < t)
-            return pack(self.anchor, chosen, t, self.promoted)
-        return pack(self.anchor, chosen, t)
+            return self.read_baseline_history(frame_index)
+        chosen_items = self.select_history_items(frame_index, frame_features)
+        self.trace["history"] = sorted(
+            item.frame_index for item in chosen_items
+        )
+        if self.rcms_enabled and self.promoted_items:
+            self.trace["rcms_cond"] = sorted(
+                item.frame_index
+                for item in self.promoted_items
+                if 0 < item.frame_index < frame_index
+            )
+            return pack_memory_history(
+                self.anchor_item,
+                chosen_items,
+                frame_index,
+                self.promoted_items,
+            )
+        return pack_memory_history(self.anchor_item, chosen_items, frame_index)
 
-    def write(self, item):
-        if item.t != self.last.t+1:
+    def read_baseline_history(
+        self,
+        frame_index: int,
+    ) -> dict[str, dict[int, Any]]:
+        """Build native-style memory slots including optional RCMS promotions."""
+        conditioning_outputs = {0: self.anchor_item.output}
+        recent_outputs = {
+            item.frame_index: item.output for item in self.recent_items
+        }
+        if self.rcms_enabled and self.promoted_items:
+            for item in self.promoted_items:
+                if 0 < item.frame_index < frame_index:
+                    conditioning_outputs[item.frame_index] = item.output
+                    recent_outputs.pop(item.frame_index, None)
+            self.trace["rcms_cond"] = sorted(
+                item.frame_index
+                for item in self.promoted_items
+                if 0 < item.frame_index < frame_index
+            )
+        self.trace["history"] = sorted(
+            set(conditioning_outputs) | set(recent_outputs)
+        )
+        return {
+            "cond_frame_outputs": conditioning_outputs,
+            "non_cond_frame_outputs": recent_outputs,
+        }
+
+    def select_history_items(
+        self,
+        frame_index: int,
+        frame_features: torch.Tensor,
+    ) -> list[Item]:
+        """Select recent and archived items according to the memory mode."""
+        chosen_items = self.recent_items[-6:]
+        mode_uses_archive = self.mode in (
+            "geometry",
+            "query",
+            "trigger",
+            "log_trigger",
+            "qsg",
+            "sparse",
+        )
+        if not (mode_uses_archive and self.archive_items):
+            return chosen_items
+        if self.mode == "sparse":
+            return self.recent_items[-3:] + self.archive_items[-3:]
+        if self.mode == "geometry":
+            ranked_pairs = sorted(
+                (
+                    (compute_correspondence(item, frame_features), item)
+                    for item in self.archive_items
+                ),
+                key=lambda pair: pair[0],
+                reverse=True,
+            )
+            matched_items = [
+                item for score, item in ranked_pairs[:2] if score >= 0.22
+            ]
+            return self.recent_items[-(6 - len(matched_items)):] + matched_items
+        return self.select_query_items(frame_index, frame_features, chosen_items)
+
+    def select_query_items(
+        self,
+        frame_index: int,
+        frame_features: torch.Tensor,
+        default_items: list[Item],
+    ) -> list[Item]:
+        """Locate foreground with the last reliable appearance and query archive."""
+        flat_features = frame_features.flatten(0, 1)
+        similarity = flat_features @ self.good_item.appearance
+        top_values, top_indices = similarity.topk(min(12, len(similarity)))
+        query = F.normalize(flat_features[top_indices].mean(0), dim=0)
+        should_fetch = True
+        if self.mode in ("trigger", "log_trigger"):
+            context_vector = build_policy_context(
+                self.last_item,
+                self.anchor_item,
+                self.good_item,
+                self.gap_frames,
+                float(top_values.mean()),
+            )
+            probability = (
+                None
+                if self.mode == "log_trigger"
+                else self.head(context_vector).sigmoid().item()
+            )
+            self.trace.update(
+                features=context_vector.tolist(),
+                probability=probability,
+            )
+            should_fetch = probability is not None and probability >= 0.5
+        if not should_fetch:
+            return default_items
+        if self.mode == "qsg":
+            votes = {
+                item.frame_index: compute_correspondence(item, frame_features)
+                for item in self.archive_items
+            }
+            votes = {
+                key: value if value >= 0.22 else 0.0
+                for key, value in votes.items()
+            }
+            return self.recent_items[-3:] + select_diverse_items(
+                self.archive_items,
+                query,
+                3,
+                votes,
+            )
+        return self.recent_items[-2:] + select_diverse_items(
+            self.archive_items + self.recent_items[:-2],
+            query,
+            4,
+        )
+
+    def write(self, item: Item) -> None:
+        """Accept or reject an item and update memory, archive and trace state."""
+        if item.frame_index != self.last_item.frame_index + 1:
             raise ValueError("out of order write")
-        if self.rcms and not self.rcms_triggered and item.presence <= 0:
-            self.rcms_triggered = True
-            candidates = {x.t: x for x in (self.recent + self.archive)}
-            picked = [x for t, x in sorted(candidates.items(), reverse=True)
-                      if 0 < t < item.t and x.rcms_quality > self.rcms_threshold][:self.rcms_k]
-            self.promoted = picked
-            self.trace["rcms_promoted"] = [x.t for x in picked]
-        ok = reliable(item, self.good)
-        mode = self.mode
-        accept = True
-        if mode == "visibility":
-            accept = ok
-        elif mode in ("probe", "log_probe"):
-            x = torch.cat([item.pointer, item.memory,
-                           context(item, self.anchor, self.last, self.gap, float(item.visible))])
-            prob = None if mode == "log_probe" else self.head(x).sigmoid().item()
-            self.trace.update(features=x.tolist(), probability=prob)
-            accept = prob is None or (item.visible and prob >= .5)
-        elif mode == "commit":
-            # One-step provisional read. Promote only after observing the next frame.
-            if self.recent and self.recent[-1].t == item.t-1:
-                pending = self.recent[-1]
-                consistent = item.visible and (iou(item.mask,pending.mask) >= .3 or
-                             float(item.appearance @ pending.appearance) >= .85)
-                if not consistent:
-                    self.trace["revoked"] = self.recent.pop().t
-                else:
-                    self.good = pending
-                    self.trace["confirmed"] = pending.t
-                    ok = reliable(item, self.good)
-            accept = ok
-        if accept:
-            self.recent.append(item)
-        if mode == "controller" and len(self.recent) == 7:
-            state = slot_state([self.anchor]+self.recent)
-            logits, value = self.head(state)
-            dist = Categorical(logits=logits)
-            act = dist.sample() if self.sample else logits.argmax()
-            removed = self.recent.pop(int(act))
-            self.trace.update(action=int(act), evicted=removed.t)
-            if self.sample:
-                self.trace.update(features=state.tolist(), old_logp=float(dist.log_prob(act)),
-                                  value=float(value))
-            accept = removed.t != item.t
-        limit = 15 if mode in ("native","box","flow") else 6
-        if mode in ("sparse","qsg"):
-            limit = 3
-        while len(self.recent) > limit:
-            old = self.recent.pop(0)
-            if mode in ("query", "geometry", "trigger", "log_trigger", "qsg", "sparse"):
-                archive_insert(self.archive, old, self.capacity)
-        self.trace["accepted"] = accept
-        self.gap = 0 if item.visible else self.gap+1
-        self.last = item
-        if mode != "commit" and ok and accept:
-            self.good = item
+        if (
+            self.rcms_enabled
+            and not self.rcms_triggered
+            and item.presence <= 0
+        ):
+            self.promote_rcms_candidates(item)
+        reliable = is_reliable_item(item, self.good_item)
+        accepted = self.apply_write_policy(item, reliable)
+        if accepted:
+            self.recent_items.append(item)
+        if self.mode == "controller" and len(self.recent_items) == 7:
+            accepted = self.apply_controller_eviction(item, accepted)
+        limit = self.get_recent_limit()
+        while len(self.recent_items) > limit:
+            old_item = self.recent_items.pop(0)
+            if self.mode in ARCHIVE_MODES:
+                insert_archive_item(self.archive_items, old_item, self.capacity)
+        self.trace["accepted"] = accepted
+        self.gap_frames = 0 if item.visible else self.gap_frames + 1
+        self.last_item = item
+        if self.mode != "commit" and reliable and accepted:
+            self.good_item = item
+
+    def promote_rcms_candidates(self, item: Item) -> None:
+        """Select high-quality earlier frames when RCMS detects disappearance."""
+        self.rcms_triggered = True
+        candidates = {
+            candidate.frame_index: candidate
+            for candidate in (self.recent_items + self.archive_items)
+        }
+        picked_items = [
+            candidate
+            for frame_index, candidate in sorted(
+                candidates.items(),
+                reverse=True,
+            )
+            if 0 < frame_index < item.frame_index
+            and candidate.rcms_quality > self.rcms_threshold
+        ][: self.rcms_k]
+        self.promoted_items = picked_items
+        self.trace["rcms_promoted"] = [
+            candidate.frame_index for candidate in picked_items
+        ]
+
+    def apply_write_policy(self, item: Item, reliable: bool) -> bool:
+        """Compute whether the current item is accepted by the active policy."""
+        if self.mode == "visibility":
+            return reliable
+        if self.mode in ("probe", "log_probe"):
+            return self.apply_probe_policy(item)
+        if self.mode == "commit":
+            return self.apply_commit_policy(item, reliable)
+        return True
+
+    def apply_probe_policy(self, item: Item) -> bool:
+        """Decide acceptance with a learned or logging probe head."""
+        context_vector = torch.cat(
+            [
+                item.pointer,
+                item.memory,
+                build_policy_context(
+                    item,
+                    self.anchor_item,
+                    self.last_item,
+                    self.gap_frames,
+                    float(item.visible),
+                ),
+            ]
+        )
+        probability = (
+            None
+            if self.mode == "log_probe"
+            else self.head(context_vector).sigmoid().item()
+        )
+        self.trace.update(
+            features=context_vector.tolist(),
+            probability=probability,
+        )
+        return probability is None or (item.visible and probability >= 0.5)
+
+    def apply_commit_policy(self, item: Item, reliable: bool) -> bool:
+        """Use one-step provisional reads and confirm after the next frame."""
+        if (
+            self.recent_items
+            and self.recent_items[-1].frame_index == item.frame_index - 1
+        ):
+            pending_item = self.recent_items[-1]
+            consistent = item.visible and (
+                intersection_over_union(item.mask, pending_item.mask) >= 0.3
+                or float(item.appearance @ pending_item.appearance) >= 0.85
+            )
+            if not consistent:
+                self.trace["revoked"] = self.recent_items.pop().frame_index
+            else:
+                self.good_item = pending_item
+                self.trace["confirmed"] = pending_item.frame_index
+                reliable = is_reliable_item(item, self.good_item)
+        return reliable
+
+    def apply_controller_eviction(self, item: Item, accepted: bool) -> bool:
+        """Sample or select a slot eviction action from the controller head."""
+        state = build_slot_state([self.anchor_item] + self.recent_items)
+        logits, value = self.head(state)
+        distribution = Categorical(logits=logits)
+        action = (
+            distribution.sample() if self.sampling else logits.argmax()
+        )
+        removed_item = self.recent_items.pop(int(action))
+        self.trace.update(
+            action=int(action),
+            evicted=removed_item.frame_index,
+        )
+        if self.sampling:
+            self.trace.update(
+                features=state.tolist(),
+                old_logp=float(distribution.log_prob(action)),
+                value=float(value),
+            )
+        return removed_item.frame_index != item.frame_index
+
+    def get_recent_limit(self) -> int:
+        """Return the recent-slot budget for the current memory mode."""
+        if self.mode in ("native", "box", "flow"):
+            return 15
+        if self.mode in ("sparse", "qsg"):
+            return 3
+        return 6

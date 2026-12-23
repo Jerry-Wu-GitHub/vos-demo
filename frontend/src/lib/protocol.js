@@ -1,34 +1,63 @@
-const encoder = new TextEncoder()
-const decoder = new TextDecoder()
+/**
+ * Frontend helpers for the binary WebSocket packet format.
+ */
+const textEncoder = new TextEncoder()
+const textDecoder = new TextDecoder()
 
+/**
+ * Encode a JSON header and binary payload into one packet buffer.
+ * @param {Record<string, any>} header JSON message header.
+ * @param {ArrayBuffer | Uint8Array} payload Binary payload.
+ * @returns {ArrayBuffer} Encoded packet buffer.
+ */
 export function encodePacket(header, payload = new ArrayBuffer(0)) {
-  const headerBytes = encoder.encode(JSON.stringify(header))
-  const payloadBytes = payload instanceof Uint8Array ? payload : new Uint8Array(payload)
-  const out = new Uint8Array(4 + headerBytes.length + payloadBytes.length)
-  new DataView(out.buffer).setUint32(0, headerBytes.length, false)
-  out.set(headerBytes, 4)
-  out.set(payloadBytes, 4 + headerBytes.length)
-  return out.buffer
+  const headerBytes = textEncoder.encode(JSON.stringify(header))
+  const payloadBytes = payload instanceof Uint8Array
+    ? payload
+    : new Uint8Array(payload)
+  const packet = new Uint8Array(
+    4 + headerBytes.length + payloadBytes.length,
+  )
+  new DataView(packet.buffer).setUint32(0, headerBytes.length, false)
+  packet.set(headerBytes, 4)
+  packet.set(payloadBytes, 4 + headerBytes.length)
+  return packet.buffer
 }
 
-export function decodePacket(buffer) {
-  const view = new DataView(buffer)
-  if (buffer.byteLength < 4) throw new Error('packet too short')
-  const length = view.getUint32(0, false)
-  const header = JSON.parse(decoder.decode(new Uint8Array(buffer, 4, length)))
-  const payload = new Uint8Array(buffer, 4 + length)
+/**
+ * Decode a packet buffer into its JSON header and binary payload.
+ * @param {ArrayBuffer} packetBuffer Packet buffer received from the server.
+ * @returns {{header: Record<string, any>, payload: Uint8Array}} Decoded packet.
+ */
+export function decodePacket(packetBuffer) {
+  const view = new DataView(packetBuffer)
+  if (packetBuffer.byteLength < 4) {
+    throw new Error('packet too short')
+  }
+  const headerLength = view.getUint32(0, false)
+  const header = JSON.parse(
+    textDecoder.decode(new Uint8Array(packetBuffer, 4, headerLength)),
+  )
+  const payload = new Uint8Array(packetBuffer, 4 + headerLength)
   return { header, payload }
 }
 
+/**
+ * Convert a blob to base64 without the data URL prefix.
+ * @param {Blob} blob Source blob.
+ * @returns {Promise<string>} Base64 encoded content.
+ */
 export function blobToBase64(blob) {
   return new Promise((resolve, reject) => {
     const reader = new FileReader()
     reader.onload = () => {
       const result = String(reader.result || '')
-      const index = result.indexOf(',')
-      resolve(index >= 0 ? result.slice(index + 1) : result)
+      const commaIndex = result.indexOf(',')
+      resolve(commaIndex >= 0 ? result.slice(commaIndex + 1) : result)
     }
-    reader.onerror = () => reject(reader.error || new Error('base64 encode failed'))
+    reader.onerror = () => {
+      reject(reader.error || new Error('base64 encode failed'))
+    }
     reader.readAsDataURL(blob)
   })
 }
