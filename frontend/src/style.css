@@ -323,6 +323,17 @@ button:disabled {
   margin-left: auto;
 }
 
+.download-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 10px 12px;
+  border: 1px solid var(--border-soft);
+  border-radius: 12px;
+  background: var(--bg-panel);
+}
+
 .side-panel {
   min-height: 0;
   overflow-y: auto;

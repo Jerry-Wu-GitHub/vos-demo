@@ -80,6 +80,26 @@
               </button>
               <span class="hint stage-hint">{{ stageHint }}</span>
             </div>
+
+            <div v-if="phase === 'done'" class="download-bar">
+              <button
+                class="btn primary"
+                type="button"
+                :disabled="exportingVideo || exportingMasks"
+                @click="showVideoDownload = true"
+              >
+                {{ exportingVideo ? `正在导出视频 ${exportProgress}%` : '下载视频（带掩码）' }}
+              </button>
+              <button
+                class="btn ghost"
+                type="button"
+                :disabled="exportingMasks || exportingVideo"
+                @click="downloadMasks"
+              >
+                {{ exportingMasks ? `正在导出掩码 ${masksExportProgress}%` : '下载掩码' }}
+              </button>
+              <span v-if="exportingVideo" class="hint">导出视频按原视频时长进行录制，请稍候。</span>
+            </div>
           </div>
         </template>
       </section>
@@ -197,6 +217,12 @@
     </main>
 
     <SettingsModal :open="showSettings" :settings="settings" @close="showSettings = false" @apply="applySettings" />
+    <VideoDownloadModal
+      :open="showVideoDownload"
+      :settings="settings"
+      @close="showVideoDownload = false"
+      @confirm="startMaskedVideoDownload"
+    />
 
     <div v-if="dragActive" class="drag-overlay">
       <div class="drag-box">释放鼠标以导入视频</div>
@@ -210,6 +236,15 @@
 <script setup>
 import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import SettingsModal from './components/SettingsModal.vue'
+import VideoDownloadModal from './components/VideoDownloadModal.vue'
+import {
+  buildMasksZip,
+  colorizeMaskBitmap,
+  computeEvenExportSize,
+  pickRecordingMime,
+  sanitizeBaseName,
+  triggerDownload,
+} from './lib/exporting.js'
 import { blobToBase64, decodePacket, encodePacket } from './lib/protocol.js'
 import { FrameExtractor, waitForEvent } from './lib/videoFrames.js'
 
@@ -291,6 +326,11 @@ const playing = ref(false)
 const runBaseModel = ref('')
 const runScheme = ref('')
 const hasConfirmedMask = ref(false)
+const showVideoDownload = ref(false)
+const exportingMasks = ref(false)
+const exportingVideo = ref(false)
+const masksExportProgress = ref(0)
+const exportProgress = ref(0)
 
 let confirmedMaskBlob = null
 let ws = null
@@ -318,6 +358,7 @@ let brushHover = null
 let drawToken = 0
 let maskLoadToken = 0
 let rafId = 0
+let exportRafId = 0
 
 const frameAspect = computed(() => {
   if (!originalWidth.value || !originalHeight.value) return '16 / 9'
@@ -1458,6 +1499,183 @@ async function rerunWithMask() {
     closeWebSocket()
     phase.value = 'error'
     log(`重新推理失败：${error.message || error}`, 'error')
+  }
+}
+
+function videoBaseName() {
+  return sanitizeBaseName(videoFile.value?.name || 'video')
+}
+
+async function downloadMasks() {
+  if (exportingMasks.value || phase.value !== 'done' || !videoFile.value) return
+  exportingMasks.value = true
+  masksExportProgress.value = 0
+  log('开始导出掩码压缩包…')
+  try {
+    const zipBlob = await buildMasksZip({
+      masks,
+      totalFrames: totalFrames.value,
+      videoName: videoFile.value.name,
+      originalWidth: originalWidth.value,
+      originalHeight: originalHeight.value,
+      onProgress: (done, total) => {
+        masksExportProgress.value = total ? Math.round((done / total) * 100) : 0
+      },
+    })
+    triggerDownload(zipBlob, `${videoBaseName()}_masks.zip`)
+    log('掩码压缩包已下载', 'ok')
+  } catch (error) {
+    log(`导出掩码失败：${error.message || error}`, 'error')
+  } finally {
+    exportingMasks.value = false
+  }
+}
+
+async function startMaskedVideoDownload(options) {
+  showVideoDownload.value = false
+  if (exportingVideo.value || phase.value !== 'done' || !videoFile.value) return
+  const fps = Math.max(1, Math.min(60, Number(options?.fps) || settings.fps || 6))
+  const resolution = Number(options?.resolution) || settings.resolution || 480
+  exportingVideo.value = true
+  exportProgress.value = 0
+  log(`开始导出带掩码视频：${fps} fps · ${resolution}P`)
+  let exportVideo = null
+  let recorder = null
+  let stream = null
+  let drawActive = false
+  try {
+    const { width, height } = computeEvenExportSize(originalWidth.value, originalHeight.value, resolution)
+    const canvas = document.createElement('canvas')
+    canvas.width = width
+    canvas.height = height
+    const ctx = canvas.getContext('2d')
+    exportVideo = document.createElement('video')
+    exportVideo.muted = true
+    exportVideo.playsInline = true
+    exportVideo.preload = 'auto'
+    exportVideo.className = 'hidden-video'
+    exportVideo.src = videoUrl.value
+    document.body.appendChild(exportVideo)
+    if (exportVideo.readyState < 1) {
+      await waitForEvent(exportVideo, 'loadedmetadata', 8000)
+    }
+    if (exportVideo.readyState < 2) {
+      await waitForEvent(exportVideo, 'loadeddata', 8000).catch(() => {})
+    }
+    const mime = pickRecordingMime()
+    if (!mime) throw new Error('当前浏览器不支持视频录制')
+
+    let lastMaskIdx = 0
+    let readyIdx = -1
+    let currentMaskCanvas = null
+    const ensureMask = async (index) => {
+      if (index === lastMaskIdx && readyIdx === index) return
+      lastMaskIdx = index
+      try {
+        const bitmap = await getFrameBitmap(index)
+        if (lastMaskIdx !== index) return
+        currentMaskCanvas = bitmap ? colorizeMaskBitmap(bitmap) : null
+        readyIdx = index
+      } catch (error) {
+        if (lastMaskIdx === index) {
+          currentMaskCanvas = null
+          readyIdx = index
+        }
+      }
+    }
+    await ensureMask(0)
+
+    const canvasStream = canvas.captureStream(fps)
+    stream = new MediaStream()
+    for (const track of canvasStream.getVideoTracks()) stream.addTrack(track)
+    const bitrate = Math.min(12_000_000, Math.max(1_500_000, Math.round(width * height * fps * 0.12)))
+    recorder = new MediaRecorder(stream, { mimeType: mime, videoBitsPerSecond: bitrate })
+    const chunks = []
+    recorder.ondataavailable = (event) => {
+      if (event.data && event.data.size) chunks.push(event.data)
+    }
+    const stopped = new Promise((resolve, reject) => {
+      recorder.onstop = () => resolve()
+      recorder.onerror = (event) => reject(event.error || new Error('视频录制失败'))
+    })
+
+    const paintFrame = (time) => {
+      ctx.clearRect(0, 0, width, height)
+      ctx.drawImage(exportVideo, 0, 0, width, height)
+      const idx = clamp(indexForTime(time), 0, Math.max(0, totalFrames.value - 1))
+      if (idx !== lastMaskIdx) ensureMask(idx)
+      if (currentMaskCanvas && readyIdx === idx) {
+        ctx.save()
+        ctx.imageSmoothingEnabled = false
+        ctx.drawImage(currentMaskCanvas, 0, 0, width, height)
+        ctx.restore()
+      }
+    }
+
+    const drawFrame = () => {
+      if (!drawActive) return
+      const time = exportVideo.currentTime
+      paintFrame(time)
+      const totalDuration = Number.isFinite(exportVideo.duration) && exportVideo.duration > 0
+        ? exportVideo.duration
+        : duration.value
+      exportProgress.value = Math.min(99, Math.round((time / Math.max(0.001, totalDuration)) * 100))
+      exportRafId = requestAnimationFrame(drawFrame)
+    }
+
+    paintFrame(0)
+    const ended = new Promise((resolve, reject) => {
+      exportVideo.addEventListener('ended', () => resolve(), { once: true })
+      exportVideo.addEventListener('error', () => reject(new Error('视频解码失败')), { once: true })
+    })
+    recorder.start(1000)
+    drawActive = true
+    try {
+      await exportVideo.play()
+    } catch (error) {
+      exportVideo.muted = true
+      await exportVideo.play()
+    }
+    exportRafId = requestAnimationFrame(drawFrame)
+    await ended
+    await new Promise((resolve) => setTimeout(resolve, Math.max(120, Math.ceil(1000 / fps))))
+    drawActive = false
+    if (exportRafId) {
+      cancelAnimationFrame(exportRafId)
+      exportRafId = 0
+    }
+    if (recorder.state !== 'inactive') recorder.stop()
+    await stopped
+    const blob = new Blob(chunks, { type: mime })
+    const ext = mime.includes('mp4') ? 'mp4' : 'webm'
+    triggerDownload(blob, `${videoBaseName()}_masked_${fps}fps_${resolution}P.${ext}`)
+    exportProgress.value = 100
+    log('带掩码视频已下载', 'ok')
+  } catch (error) {
+    drawActive = false
+    if (exportRafId) {
+      cancelAnimationFrame(exportRafId)
+      exportRafId = 0
+    }
+    if (recorder && recorder.state !== 'inactive') {
+      try { recorder.stop() } catch (stopError) { /* ignore */ }
+    }
+    if (stream) {
+      for (const track of stream.getTracks()) track.stop()
+    }
+    log(`导出视频失败：${error.message || error}`, 'error')
+  } finally {
+    exportingVideo.value = false
+    if (exportVideo) {
+      try {
+        exportVideo.pause()
+        exportVideo.removeAttribute('src')
+        exportVideo.load()
+        exportVideo.remove()
+      } catch (error) {
+        // ignore
+      }
+    }
   }
 }
 
