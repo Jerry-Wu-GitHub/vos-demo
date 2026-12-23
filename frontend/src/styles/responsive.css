@@ -18,6 +18,6 @@
   }
 
   .stage-frame {
-    max-height: 62vh;
+    --stage-max-height: 62vh;
   }
 }

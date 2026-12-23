@@ -6,9 +6,11 @@
 }
 
 .stage-frame {
+  --stage-max-height: calc(100vh - 250px);
   position: relative;
   width: 100%;
-  max-height: calc(100vh - 250px);
+  max-width: calc(var(--stage-max-height) * var(--frame-ratio, 1.7778));
+  aspect-ratio: var(--frame-ratio, 1.7778);
   margin: 0 auto;
   border-radius: 14px;
   overflow: hidden;

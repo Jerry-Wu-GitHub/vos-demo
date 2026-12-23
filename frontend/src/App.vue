@@ -27,7 +27,7 @@
 
         <template v-else>
           <div class="stage-card">
-            <div class="stage-frame" :style="{ aspectRatio: frameAspect }">
+            <div class="stage-frame" :style="{ '--frame-ratio': frameRatio }">
               <video
                 ref="visibleVideo"
                 class="stage-video"
@@ -299,7 +299,7 @@ const {
   exportingVideo,
   masksExportProgress,
   exportProgress,
-  frameAspect,
+  frameRatio,
   maskEditing,
   overlayInteractive,
   phaseLabel,

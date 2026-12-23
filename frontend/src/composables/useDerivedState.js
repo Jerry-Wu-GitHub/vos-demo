@@ -44,9 +44,11 @@ export function useDerivedState(application) {
     runtime,
   } = application
 
-  application.frameAspect = computed(() => {
-    if (!originalWidth.value || !originalHeight.value) return '16 / 9'
-    return `${originalWidth.value} / ${originalHeight.value}`
+  application.frameRatio = computed(() => {
+    if (!originalWidth.value || !originalHeight.value) {
+      return 16 / 9
+    }
+    return originalWidth.value / originalHeight.value
   })
 
   application.controlsLocked = computed(
