@@ -247,6 +247,7 @@ import {
 } from './lib/exporting.js'
 import { blobToBase64, decodePacket, encodePacket } from './lib/protocol.js'
 import { FrameExtractor, waitForEvent } from './lib/videoFrames.js'
+import { fixWebmDuration } from './lib/webm.js'
 
 const baseModels = [
   { value: 'sam2_tiny', label: 'SAM2.1-Tiny' },
@@ -1543,6 +1544,7 @@ async function startMaskedVideoDownload(options) {
   let recorder = null
   let stream = null
   let drawActive = false
+  let recordingStartedAt = 0
   try {
     const { width, height } = computeEvenExportSize(originalWidth.value, originalHeight.value, resolution)
     const canvas = document.createElement('canvas')
@@ -1629,6 +1631,7 @@ async function startMaskedVideoDownload(options) {
       exportVideo.addEventListener('error', () => reject(new Error('视频解码失败')), { once: true })
     })
     recorder.start(1000)
+    recordingStartedAt = performance.now()
     drawActive = true
     try {
       await exportVideo.play()
@@ -1645,9 +1648,12 @@ async function startMaskedVideoDownload(options) {
       exportRafId = 0
     }
     if (recorder.state !== 'inactive') recorder.stop()
+    const recordingMs = Math.max(1, Math.round(performance.now() - recordingStartedAt))
     await stopped
-    const blob = new Blob(chunks, { type: mime })
-    const ext = mime.includes('mp4') ? 'mp4' : 'webm'
+    const rawBlob = new Blob(chunks, { type: mime })
+    const isMp4 = mime.includes('mp4')
+    const blob = isMp4 ? rawBlob : await fixWebmDuration(rawBlob, recordingMs)
+    const ext = isMp4 ? 'mp4' : 'webm'
     triggerDownload(blob, `${videoBaseName()}_masked_${fps}fps_${resolution}P.${ext}`)
     exportProgress.value = 100
     log('带掩码视频已下载', 'ok')
