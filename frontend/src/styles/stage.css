@@ -1,6 +1,7 @@
 ﻿.stage-card {
   display: flex;
   flex-direction: column;
+  flex-shrink: 0;
   gap: 10px;
   min-height: 0;
 }
@@ -8,6 +9,7 @@
 .stage-frame {
   --stage-max-height: calc(100vh - 250px);
   position: relative;
+  flex-shrink: 0;
   width: 100%;
   max-width: calc(var(--stage-max-height) * var(--frame-ratio, 1.7778));
   aspect-ratio: var(--frame-ratio, 1.7778);
